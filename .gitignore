@@ -1,0 +1,59 @@
+# Build trees
+/build/
+/cmake-build-*/
+/out/
+/install/
+compile_commands.json
+compile_flags.txt
+
+# CMake and CTest
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+Testing/
+CTestTestfile.cmake
+cmake_install.cmake
+install_manifest.txt
+
+# Test and benchmark artifacts
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+*.trace
+*.log
+/tmp/
+/perf.data*
+/results/
+
+# Clang tooling
+.cache/
+.clangd/
+.clang-tidy-cache
+*.plist
+
+# Binaries and objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Local environment
+.env
+.env.*
+!.env.example
