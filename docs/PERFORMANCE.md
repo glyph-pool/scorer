@@ -1,153 +1,106 @@
-# Performance plan
+# Performance
 
-This is a design and measurement plan, not a report. The scaffold contains no scoring
-code and no benchmark numbers. No throughput or latency figures should be quoted until
-they are measured with the pinned task artifact and the pinned engine commit.
+This document records the measured CPU paths and the benchmark method. It is not a
+service-level guarantee. Re-measure on the pool host class before capacity planning.
 
-## Goals and non-goals
+## Measured release build
 
-The scorer is on the share-acceptance path: one score per submitted share, with batches
-when the pool flushes several shares at once. The goals are predictable single-request
-latency on the pool's CPU budget, linear batch throughput with worker count, and no
-per-request allocation large enough to matter relative to the walk.
+Host: AMD Ryzen 7 8700G (8 cores / 16 threads, Zen 4), Linux 6.18 WSL2, GCC 13.5,
+release preset (`RelWithDebInfo`), epoch-243 provider fixture (8,766 targets, 34,816-byte
+root ANN, nonce `L=1, K=0`, `shift_limit=6`, parent shift 0).
 
-Non-goals: beating the upstream engine by an arbitrary margin, changing the result for
-speed, or adding an approximation mode. A faster build must be bit-identical to the
-scalar reference. If an optimization cannot be proven identical, it does not ship.
+| Path | Pool init | Per walk | Walks/s/core |
+| --- | --- | --- | --- |
+| AVX-512 core bit-sliced | 1.26–1.75 s | 0.38–0.55 s | 1.8–2.6 |
+| AVX2 core gather | 1.77 s | 6.66 s | 0.15 |
+| Scalar reference | 2.39 s | 19.8 s | 0.05 |
 
-## Instruction-set targets
+The AVX-512 range is run-to-run variance on WSL2; the clean 5-walk benchmark measured
+0.506 s/walk (1.98 walks/s/core) and the release spot check measured 0.382 s/walk. Re-run
+on the pool host before capacity planning.
 
-- **Baseline:** portable C++20 scalar/SSE2 code path, built for the generic x86-64 target.
-  This is the reference for correctness and the fallback for older CPUs.
-- **AVX2:** `-mavx2` (plus BMI2 where used) in dedicated translation units or via target
-  attributes/function multiversioning. Runtime dispatch checks CPUID leaf 7 and OSXSAVE
-  before calling it.
-- **AVX-512:** `-mavx512f -mavx512bw -mavx512vl` where the implementation requires them,
-  also isolated behind runtime dispatch. XCR0 must be checked with XGETBV; a CPU that
-  advertises AVX-512 but has the state disabled by firmware or the kernel must fall back.
-- Release artifacts do not use `-march=native` or `-mcpu=native`. Host-specific builds are
-  allowed only for local benchmarking, never for the Docker image or published binaries.
-- Dispatch happens once per process (or once per worker) and is logged at startup. The
-  selected path is exposed as a metric label, not as a scoring input.
-- Each accelerated path is tested against the scalar path on the shared conformance
-  fixtures. Sanitizer builds are still expected to pass, which requires the vector code to
-  respect alignment and aliasing rules.
+Pool init is dominated by the 512 MiB derivation and happens once per seed. The AVX-512
+walk is the only path intended for production throughput; AVX2/scalar are correctness
+fallbacks for hosts without the required AVX-512 feature set.
 
-The upstream engine already has AVX2 and AVX-512 scoring paths alongside a reference; the
-scaffold mirrors that three-tier structure rather than inventing a new one.
+The result is byte-identical across paths on the fixture:
 
-## Batch scoring
+```text
+score=5690 shift=0 ranking_key=0xffff163a parent_error=5884 parent_shift=0
+```
 
-`POST /v1/score-batch` and the sidecar `score_batch` accept up to 64 independent items.
+## Runtime dispatch
 
-- Decode the batch envelope once and validate each item independently. A bad item yields a
-  per-item error result; it never aborts the batch.
-- Group items by `mining_seed` and `task_hash` so the random pool and decoded task targets
-  are shared. The pool derivation is large; doing it once per batch is mandatory.
-- Group by algorithm version and by selected ISA path. The dispatcher should not bounce
-  between paths inside one batch.
-- Feed worker threads from a bounded queue. Workers claim whole items, not sub-steps, so a
-  share's walk is not split across threads. Within one walk the engine is single-threaded.
-- Preserve input order in the response even when workers complete out of order. Ordering is
-  a contract; do not expose completion order as an optimization.
-- Keep batch memory bounded: validate count and total body size before allocating result
-  storage.
+One release library contains all paths. Dispatch selects:
 
-## Zero-copy and arena goals
+1. AVX-512 when F, CD, BW, VL, DQ, VBMI, GFNI, BMI, BMI2, and LZCNT are available.
+   The vendored core bit-sliced kernel uses VBMI/GFNI; a CPU with F/BW/DQ/VL but without
+   them safely falls back to AVX2.
+2. AVX2 when AVX2, BMI, BMI2, and LZCNT are available.
+3. Scalar otherwise.
 
-- Decode MessagePack into a per-request arena with a single up-front capacity check. No
-  `std::string` copies for binary fields; use `std::span<const std::byte>` over the decoded
-  buffer and keep the buffer alive for the request's lifetime.
-- The ANN, targets, nonce, public key, and anchor digest are views, not copies. If a field
-  must be repacked into the canonical internal form, do it once at the boundary and record
-  the cost in the benchmark.
-- Per-worker scratch for the engine is allocated once at startup and reused. The scoring
-  path performs no heap allocation after warmup. Any allocation in the walk is a bug.
-- Align hot arrays to 64 bytes for AVX-512. Keep structure-of-arrays layouts when the
-  engine is vectorized; avoid arrays of structs with mixed trit and index fields.
-- The random pool is the dominant memory object (approximately 512 MiB per seed by
-  construction). Cache one pool for the active seed, plus at most a small configurable
-  number of standby pools. Evict by LRU, and never hold an unbounded seed map.
-- Optional huge pages for the pool and worker scratch are an operator tuning knob, not a
-  requirement; the service must run with transparent huge pages disabled.
-- Request decoding, hashing, and engine scratch have separate budgets. Do not hide a copy
-  in a helper named `view`.
+The selected path is reported by `glyph_scorer_cpu_backend()`, `/healthz`, `/readyz`, and
+`scorer_build_info{backend=...}`. `GLYPH_SCORER_FORCE_BACKEND=scalar|avx2|avx512` runs the
+same binary on a chosen compiled path for CI and benchmarks. It is not a production
+selector and does not change the build.
 
-## Worker threads
+## Benchmark
 
-- Default worker count is derived from the process's available CPU affinity
-  (`std::thread::hardware_concurrency()` intersected with the cgroup quota where
-  detectable), leaving one CPU for the HTTP loop and OS. The value is configurable via
-  `GLYPH_SCORER_WORKERS`.
-- The HTTP loop never performs a walk. It decodes, validates the envelope, admits to the
-  queue, and writes the response. Workers own all engine state.
-- Admission uses a bounded queue. Saturation returns 503 with `Retry-After`; latency does
-  not grow without bound behind a backlog.
-- One walk must not require a global lock. Shared read-only state (task targets, random
-  pool, dispatch tables) is immutable after construction; per-worker state is thread-local.
-- Use condition variables or a fixed-capacity ring, not a busy-spin queue, when work is
-  bursty. Idle workers should sleep.
-- Shutdown stops admission, lets accepted items finish or hit their deadline, then joins
-  workers. No detached threads.
+```bash
+cmake --preset bench
+cmake --build --preset bench
+./build/bench/glyph-scorer-bench --walks 3
+```
 
-## CPU pinning and deployment
+The benchmark prints the CPU model, selected backend, available backend mask, fixture
+result, pool derive time, root derive time, per-walk latency, and walks/s/core. Run it
+separately with each forced backend:
 
-- Compose should let the operator pin the scorer with `cpuset`/`taskset` or Docker
-  `--cpuset-cpus`. Pinning is a deployment concern, not a code path.
-- Prefer physical cores over SMT siblings for walk-heavy workloads; benchmark both and
-  choose per deployment. Do not hardcode a core count or a topology assumption.
-- Keep the scorer on the same host or a low-latency link as the pool; it is a synchronous
-  dependency for share acknowledgement.
-- Do not co-locate the scorer with PostgreSQL or Redis on a CPU-starved host. The pool's
-  database latency must not be coupled to scoring saturation.
-- The container should request CPU, not just limit it, so the scheduler does not throttle a
-  full batch. Memory limits must account for the random pool first.
+```bash
+GLYPH_SCORER_FORCE_BACKEND=avx512 ./build/bench/glyph-scorer-bench --walks 5
+GLYPH_SCORER_FORCE_BACKEND=avx2   ./build/bench/glyph-scorer-bench --walks 2
+GLYPH_SCORER_FORCE_BACKEND=scalar ./build/bench/glyph-scorer-bench --walks 1
+```
 
-## Memory limits
-
-- One random pool is approximately 512 MiB. With the default one-pool cache, budget for
-  that pool plus per-worker scratch, decoded request buffers, and the process baseline.
-- `GLYPH_SCORER_POOL_CACHE_ENTRIES` bounds the number of pools; increasing it multiplies
-  the dominant memory cost. The service must refuse a configuration whose worst-case pool
-  cache exceeds the configured memory budget rather than being killed by the OOM killer.
-- Batch memory is bounded by maximum body size and batch count. A batch of 64 requests
-  must fit the admission budget; otherwise it is rejected before allocation.
-- Benchmarks must report peak RSS alongside latency so the pool operator can size the
-  container from measurements, not from this document.
-- Enable a cgroup memory limit in deployment and treat an OOM kill as a configuration
-  error to investigate, not a transient to retry forever.
-
-## Benchmark plan
-
-Benchmarks live in `bench/` and are built only with `-DGLYPH_SCORER_BUILD_BENCH=ON`
-(`cmake --preset bench`). They are not part of the service image.
-
-Inputs:
-
-- The pinned task artifact and a fixed set of parent ANNs/nonces from conformance
-  fixtures, checked into the repo only if their license permits; otherwise generated
-  deterministically from documented seeds.
-- The same inputs across scalar, AVX2, and AVX-512 builds, verified bit-identical before
-  timing.
-- A warmup phase that derives the random pool and touches all scratch, followed by enough
-  repetitions for a stable distribution. Report the repetition count and dispersion, not
-  just a mean.
-
-Measure:
-
-1. Single-walk latency at the parent shift and at shift 0, including successful and
-   rejected walks.
-2. Batch throughput and p50/p95/p99 latency at batch sizes 1, 8, 16, 32, and 64.
-3. Boundary costs: MessagePack decode, task-hash recompute, ANN validation, and random-pool
-   derivation, reported separately so a regression is attributable.
-4. Scaling from 1 to N workers on a fixed core set, including the point where memory
-   bandwidth or SMT contention flattens throughput.
-5. Peak RSS per pool-cache setting and per worker.
-
-Report for every run: CPU model, microcode where available, core/thread counts, kernel,
-compiler and version, full optimization flags, selected ISA path, task artifact hash,
+Report for every run: CPU model, compiler/version, full flags, backend, task fixture hash,
 engine commit, and cgroup CPU/memory limits. Keep raw results out of the repository unless
-they are small and reproducible; link to the CI artifact or benchmark log instead.
+they are small and reproducible.
 
-No number from a local machine is a service-level guarantee. The pool's capacity plan must
-be based on measurements on its own host class with its own batch mix.
+## Target
+
+For the pool's synchronous share gate, target **at least 1.5 walks/s/core on an
+AVX-512-capable host**, with pool derivation once per epoch. The measured 1.8–2.6
+walks/s meets that target on the host above. A host without AVX-512 should not be used for
+production scoring without accepting the much lower AVX2 throughput and sizing workers
+accordingly.
+
+ARM64 macOS/Linux currently uses the scalar fallback. A NEON kernel is future work; do not
+advertise AVX2/AVX-512 on ARM. CI cross-builds the aarch64 library so the non-x86 path
+does not regress.
+
+## Memory
+
+- One random pool is approximately 512 MiB per seed. The service keeps one active pool;
+  an epoch swap may transiently hold the old and new pool while in-flight calls finish.
+- Per-thread engine scratch is under 1 MiB for the vendored core engine and under 1 MiB
+  for the scalar engine.
+- Batch memory is bounded by the 8 MiB body limit and 64 items.
+- Set a cgroup memory limit that covers the pool plus scratch; `--memory=2g` is a starting
+  point, not a guarantee. An OOM kill is a configuration error, not a transient to retry
+  forever.
+
+## Deadlines
+
+The scalar engine interrupts cooperatively at mutation steps. The vendored core
+AVX2/AVX-512 walk has no mid-walk hook; the service checks the deadline before and after
+the call. A completed walk is never changed by a deadline. On AVX-512 a walk is
+sub-second, so the 30 s server ceiling is not the limiting factor.
+
+## Not measured
+
+- GPU throughput. There is no GPU implementation.
+- Multi-process or multi-host scheduling.
+- Provider network latency or submission cost.
+
+No number here is a service-level guarantee. The pool's capacity plan must be based on
+measurements on its own host class and share mix.

@@ -16,8 +16,8 @@ include(GNUInstallDirs)
 
 option(GLYPH_SCORER_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(GLYPH_SCORER_ENABLE_SANITIZERS "Build with ASan/UBSan or TSan" OFF)
-option(GLYPH_SCORER_BUILD_TESTS "Build the scorer test suite when tests/ has sources" ON)
-option(GLYPH_SCORER_BUILD_BENCH "Build the scorer benchmarks when bench/ has sources" OFF)
+option(GLYPH_SCORER_BUILD_TESTS "Build the scorer test suite" ON)
+option(GLYPH_SCORER_BUILD_BENCH "Build the scorer benchmarks" OFF)
 
 set(GLYPH_SCORER_SANITIZER
     "address,undefined"
@@ -26,10 +26,29 @@ set(GLYPH_SCORER_SANITIZER
 )
 set_property(CACHE GLYPH_SCORER_SANITIZER PROPERTY STRINGS "address,undefined" "thread")
 
+set(GLYPH_SCORER_GIT_SHA
+    "000000000000"
+    CACHE STRING
+    "12-hex git commit used in the build identifier (Docker/CI pass this explicitly)"
+)
+if(GLYPH_SCORER_GIT_SHA STREQUAL "000000000000")
+    execute_process(
+        COMMAND git rev-parse --short=12 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE GLYPH_SCORER_GIT_SHA_DETECTED
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE GLYPH_SCORER_GIT_RESULT
+    )
+    if(GLYPH_SCORER_GIT_RESULT EQUAL 0 AND NOT GLYPH_SCORER_GIT_SHA_DETECTED STREQUAL "")
+        set(GLYPH_SCORER_GIT_SHA "${GLYPH_SCORER_GIT_SHA_DETECTED}")
+    endif()
+endif()
+set(GLYPH_SCORER_VERSION_STRING "${PROJECT_VERSION}+g${GLYPH_SCORER_GIT_SHA}")
+message(STATUS "glyph-scorer build identifier: ${GLYPH_SCORER_VERSION_STRING}")
+
 find_package(Threads REQUIRED)
 
-# Common compile settings and include path. Nothing in this target is installed on its own;
-# concrete libraries and executables below carry it.
 add_library(glyph-scorer-options INTERFACE)
 add_library(glyph::scorer-options ALIAS glyph-scorer-options)
 target_compile_features(glyph-scorer-options INTERFACE cxx_std_20)
@@ -38,18 +57,20 @@ target_include_directories(
     INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
               "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
+target_compile_definitions(
+    glyph-scorer-options
+    INTERFACE GLYPH_SCORER_VERSION_STRING="${GLYPH_SCORER_VERSION_STRING}"
+)
 target_link_libraries(glyph-scorer-options INTERFACE Threads::Threads)
 
 glyph_scorer_set_warnings(glyph-scorer-options INTERFACE)
 if(GLYPH_SCORER_WARNINGS_AS_ERRORS)
     glyph_scorer_set_warnings_as_errors(glyph-scorer-options INTERFACE)
 endif()
-
 if(GLYPH_SCORER_ENABLE_SANITIZERS)
     glyph_scorer_enable_sanitizers(glyph-scorer-options INTERFACE)
 endif()
 
-set(GLYPH_SCORER_CORE_SOURCES "")
 file(
     GLOB_RECURSE GLYPH_SCORER_CORE_SOURCES
     CONFIGURE_DEPENDS
@@ -57,32 +78,94 @@ file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cxx"
 )
-
-if(GLYPH_SCORER_CORE_SOURCES)
-    add_library(glyph-scorer-core STATIC ${GLYPH_SCORER_CORE_SOURCES})
-    set_target_properties(
-        glyph-scorer-core
-        PROPERTIES CXX_STANDARD 20
-                   CXX_STANDARD_REQUIRED YES
-                   CXX_EXTENSIONS NO
-                   POSITION_INDEPENDENT_CODE ON
-                   OUTPUT_NAME glyph-scorer-core
-    )
-    target_link_libraries(glyph-scorer-core PUBLIC glyph-scorer-options)
-    set(GLYPH_SCORER_CORE_IS_INTERFACE FALSE)
-else()
-    # The scaffold intentionally ships no scoring code yet. Keeping the canonical target name
-    # available lets consumers and CI configure before the first translation unit lands.
-    add_library(glyph-scorer-core INTERFACE)
-    target_link_libraries(glyph-scorer-core INTERFACE glyph-scorer-options)
-    set(GLYPH_SCORER_CORE_IS_INTERFACE TRUE)
-    message(STATUS "glyph-scorer: no sources under src/core; glyph-scorer-core is an interface target")
+if(NOT GLYPH_SCORER_CORE_SOURCES)
+    message(FATAL_ERROR "glyph-scorer: src/core has no sources")
 endif()
-add_library(glyph::scorer-core ALIAS glyph-scorer-core)
 
-# HTTP building blocks: request decoding, routing, response encoding. These are library
-# sources, not a second entry point; the single glyph-scorer executable serves both the
-# HTTP service and the stdio sidecar.
+# The ISA-specific translation units are added only on x86. Remove them from the
+# unconditional glob first so aarch64/arm64 never sees -mavx flags or the
+# vendored x86 headers.
+list(
+    REMOVE_ITEM GLYPH_SCORER_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx2.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx512.cpp"
+)
+
+set(GLYPH_SCORER_X86 FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x86_64h)$")
+    set(GLYPH_SCORER_X86 TRUE)
+    list(
+        APPEND GLYPH_SCORER_CORE_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx2.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx512.cpp"
+    )
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx2.cpp"
+        PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mbmi;-mbmi2;-mlzcnt;-w"
+            COMPILE_DEFINITIONS
+                "NO_UEFI;NDEBUG;BPP9000_ADVANCE_THRESHOLD=3504;BPP9000_SOLUTION_THRESHOLD_DEFAULT=4350;BPP9000_WINDOW_WIDTH=8760;NEURAXON_SOLUTION_THRESHOLD_DEFAULT=0"
+    )
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx512.cpp"
+        PROPERTIES
+            COMPILE_OPTIONS
+                "-mavx512f;-mavx512cd;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mgfni;-mbmi;-mbmi2;-mlzcnt;-w"
+            COMPILE_DEFINITIONS
+                "NO_UEFI;NDEBUG;BPP9000_ADVANCE_THRESHOLD=3504;BPP9000_SOLUTION_THRESHOLD_DEFAULT=4350;BPP9000_WINDOW_WIDTH=8760;NEURAXON_SOLUTION_THRESHOLD_DEFAULT=0"
+    )
+endif()
+
+add_library(glyph-scorer-core STATIC ${GLYPH_SCORER_CORE_SOURCES})
+add_library(glyph::scorer-core ALIAS glyph-scorer-core)
+set_target_properties(
+    glyph-scorer-core
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED YES
+               CXX_EXTENSIONS NO
+               POSITION_INDEPENDENT_CODE ON
+               OUTPUT_NAME glyph-scorer-core
+)
+if(GLYPH_SCORER_X86)
+    target_include_directories(
+        glyph-scorer-core
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qubic_core/compat"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qubic_core/src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qubic_core"
+    )
+endif()
+target_link_libraries(glyph-scorer-core PUBLIC glyph-scorer-options)
+
+# The stable C ABI shared library loaded by Bun (libglyph_scorer.so / .dylib).
+file(
+    GLOB_RECURSE GLYPH_SCORER_ABI_SOURCES
+    CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/abi/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/abi/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/abi/*.cxx"
+)
+if(NOT GLYPH_SCORER_ABI_SOURCES)
+    message(FATAL_ERROR "glyph-scorer: src/abi has no sources")
+endif()
+
+add_library(glyph_scorer SHARED ${GLYPH_SCORER_ABI_SOURCES})
+add_library(glyph::scorer-shared ALIAS glyph_scorer)
+set_target_properties(
+    glyph_scorer
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED YES
+               CXX_EXTENSIONS NO
+               POSITION_INDEPENDENT_CODE ON
+               OUTPUT_NAME glyph_scorer
+               VERSION "${PROJECT_VERSION}"
+               SOVERSION 1
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+)
+target_compile_definitions(glyph_scorer PRIVATE GLYPH_SCORER_BUILDING=1)
+target_link_libraries(glyph_scorer PRIVATE glyph-scorer-core)
+
+# HTTP/MessagePack library, used only by the service and CLI.
 file(
     GLOB_RECURSE GLYPH_SCORER_HTTP_SOURCES
     CONFIGURE_DEPENDS
@@ -103,11 +186,9 @@ if(GLYPH_SCORER_HTTP_SOURCES)
     set(GLYPH_SCORER_HTTP_AVAILABLE TRUE)
 else()
     set(GLYPH_SCORER_HTTP_AVAILABLE FALSE)
-    message(STATUS "glyph-scorer: no sources under src/http; HTTP library target not created")
 endif()
 
-# Single CLI entry point. `glyph-scorer serve` runs the HTTP service; `glyph-scorer score
-# --stdio` runs the miner sidecar. src/cli owns main().
+# Single CLI entry point: serve, score, healthcheck, task-hash, --version.
 file(
     GLOB_RECURSE GLYPH_SCORER_CLI_SOURCES
     CONFIGURE_DEPENDS
@@ -117,6 +198,7 @@ file(
 )
 if(GLYPH_SCORER_CLI_SOURCES)
     add_executable(glyph-scorer ${GLYPH_SCORER_CLI_SOURCES})
+    target_include_directories(glyph-scorer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(glyph-scorer PRIVATE glyph::scorer-core)
     if(GLYPH_SCORER_HTTP_AVAILABLE)
         target_link_libraries(glyph-scorer PRIVATE glyph-scorer-http)
@@ -143,10 +225,12 @@ if(GLYPH_SCORER_BUILD_TESTS AND BUILD_TESTING)
     )
     if(GLYPH_SCORER_TEST_SOURCES)
         add_executable(glyph-scorer-tests ${GLYPH_SCORER_TEST_SOURCES})
-        target_link_libraries(glyph-scorer-tests PRIVATE glyph::scorer-core)
+        target_link_libraries(glyph-scorer-tests PRIVATE glyph::scorer-core glyph_scorer)
+        if(GLYPH_SCORER_HTTP_AVAILABLE)
+            target_link_libraries(glyph-scorer-tests PRIVATE glyph-scorer-http)
+        endif()
+        target_include_directories(glyph-scorer-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         add_test(NAME glyph-scorer-tests COMMAND glyph-scorer-tests)
-    else()
-        message(STATUS "glyph-scorer: no sources under tests/; test target not created")
     endif()
 endif()
 
@@ -161,14 +245,16 @@ if(GLYPH_SCORER_BUILD_BENCH)
     if(GLYPH_SCORER_BENCH_SOURCES)
         add_executable(glyph-scorer-bench ${GLYPH_SCORER_BENCH_SOURCES})
         target_link_libraries(glyph-scorer-bench PRIVATE glyph::scorer-core)
+        target_include_directories(
+            glyph-scorer-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                                       "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        )
         set_target_properties(
             glyph-scorer-bench
             PROPERTIES CXX_STANDARD 20
                        CXX_STANDARD_REQUIRED YES
                        CXX_EXTENSIONS NO
         )
-    else()
-        message(STATUS "glyph-scorer: no sources under bench/; benchmark target not created")
     endif()
 endif()
 
@@ -176,12 +262,16 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/" DESTINATION "${CMAKE_IN
 if(TARGET glyph-scorer)
     install(TARGETS glyph-scorer RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
-if(NOT GLYPH_SCORER_CORE_IS_INTERFACE)
-    install(
-        TARGETS glyph-scorer-core
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    )
-endif()
+install(
+    TARGETS glyph_scorer
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+install(
+    TARGETS glyph-scorer-core
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
 
 message(STATUS "glyph-scorer ${PROJECT_VERSION}: C++${CMAKE_CXX_STANDARD} compiler ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")

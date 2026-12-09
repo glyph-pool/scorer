@@ -19,4 +19,84 @@ jobs:
     uses: glyph-pool/.github/.github/workflows/ci-native.yml@main
     with:
       working-directory: .
-      run-tests: false
+      run-tests: true
+
+  artifacts:
+    name: release-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-13, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes ninja-build cmake
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja || true
+
+      - name: Configure tests
+        run: cmake --preset ci -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+
+      - name: Build tests
+        run: cmake --build --preset ci --parallel
+
+      - name: Test automatic dispatch
+        run: ctest --preset ci --output-on-failure
+
+      - name: Test each forced CPU path (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for backend in scalar avx2 avx512; do
+            echo "== $backend =="
+            GLYPH_SCORER_FORCE_BACKEND="$backend" ctest --preset ci --output-on-failure
+          done
+
+      - name: Configure release
+        run: cmake --preset release -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+
+      - name: Build release
+        run: cmake --build --preset release --parallel
+
+      - name: Verify per-ISA template symbols (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/check_odr.sh build/release/libglyph_scorer.so
+
+      - name: Upload release library and CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: glyph-scorer-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            build/release/libglyph_scorer.so*
+            build/release/libglyph_scorer*.dylib
+            build/release/glyph-scorer
+
+  aarch64-cross:
+    name: aarch64-cross
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ninja-build cmake g++-aarch64-linux-gnu
+      - name: Configure aarch64
+        run: >
+          cmake -S . -B build/aarch64 -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=Linux
+          -DCMAKE_SYSTEM_PROCESSOR=aarch64
+          -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+          -DGLYPH_SCORER_BUILD_TESTS=OFF
+          -DGLYPH_SCORER_BUILD_BENCH=OFF
+          -DGLYPH_SCORER_WARNINGS_AS_ERRORS=ON
+          -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+      - name: Build aarch64
+        run: cmake --build build/aarch64 --parallel
+      - name: Check aarch64 library
+        run: file build/aarch64/libglyph_scorer.so.0.1.0

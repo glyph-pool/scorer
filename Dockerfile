@@ -4,6 +4,7 @@
 FROM debian:bookworm-slim AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG GIT_SHA=000000000000
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
@@ -20,8 +21,11 @@ COPY CMakeLists.txt CMakePresets.json ./
 COPY cmake/ ./cmake/
 COPY include/ ./include/
 COPY src/ ./src/
+COPY third_party/ ./third_party/
 
-RUN cmake --preset release -DCMAKE_INSTALL_PREFIX=/opt/glyph-scorer \
+RUN cmake --preset release \
+        -DCMAKE_INSTALL_PREFIX=/opt/glyph-scorer \
+        -DGLYPH_SCORER_GIT_SHA="${GIT_SHA}" \
     && cmake --build --preset release --parallel \
     && cmake --install build/release
 
@@ -33,7 +37,6 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \
-        curl \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 glyph \
@@ -42,16 +45,15 @@ RUN apt-get update \
 
 COPY --from=build /opt/glyph-scorer/ /opt/glyph-scorer/
 
-ENV PATH=/opt/glyph-scorer/bin:$PATH
+ENV PATH=/opt/glyph-scorer/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/glyph-scorer/lib
 
 USER 10001:10001
 
 EXPOSE 4100
 
-# The service answers GET /healthz with 200 and a JSON body once it is live.
-# While the process is starting (including the first random-pool derivation),
-# the healthcheck stays unhealthy until the HTTP listener responds.
+# Health is served by the scorer itself; no curl dependency in the image.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
-    CMD ["curl", "--fail", "--silent", "--show-error", "--max-time", "2", "http://127.0.0.1:4100/healthz"]
+    CMD ["glyph-scorer", "healthcheck", "--url", "http://127.0.0.1:4100/healthz"]
 
 CMD ["glyph-scorer", "serve", "--listen", "0.0.0.0:4100"]

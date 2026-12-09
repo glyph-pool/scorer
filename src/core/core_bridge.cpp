@@ -1,0 +1,134 @@
+#include "core_bridge.hpp"
+
+#include <cstdlib>
+#include <cstring>
+
+namespace glyph::scorer::core_bridge {
+
+#if defined(__x86_64__) || defined(_M_X64)
+namespace avx2 {
+Result score(const std::uint8_t* pool, std::uint32_t control_index,
+             std::uint32_t output_index, const std::uint8_t* parent_ann,
+             const std::uint8_t* targets, std::uint32_t targets_len,
+             std::uint32_t shift_limit, std::uint32_t parent_shift,
+             const std::uint8_t* public_key, const std::uint8_t* nonce,
+             const std::uint8_t* anchor_tick_digest) noexcept;
+}  // namespace avx2
+
+namespace avx512 {
+Result score(const std::uint8_t* pool, std::uint32_t control_index,
+             std::uint32_t output_index, const std::uint8_t* parent_ann,
+             const std::uint8_t* targets, std::uint32_t targets_len,
+             std::uint32_t shift_limit, std::uint32_t parent_shift,
+             const std::uint8_t* public_key, const std::uint8_t* nonce,
+             const std::uint8_t* anchor_tick_digest) noexcept;
+}  // namespace avx512
+#endif
+
+namespace {
+
+// Diagnostic override for CI and benchmarks. Production dispatch is automatic;
+// this lets one binary be validated on every compiled path.
+int forced_backend() noexcept {
+    static const int forced = [] {
+        const char* value = std::getenv("GLYPH_SCORER_FORCE_BACKEND");
+        if (value == nullptr) return 0;
+        if (std::strcmp(value, "scalar") == 0) return 1;
+        if (std::strcmp(value, "avx2") == 0) return 2;
+        if (std::strcmp(value, "avx512") == 0) return 3;
+        return 0;
+    }();
+    return forced;
+}
+
+}  // namespace
+
+#if defined(__x86_64__) || defined(_M_X64)
+namespace {
+
+bool cpu_has_avx2() noexcept {
+    static const bool available = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") &&
+               __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
+    }();
+    return available;
+}
+
+bool cpu_has_avx512() noexcept {
+    static const bool available = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") &&
+               __builtin_cpu_supports("avx512cd") &&
+               __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vl") &&
+               __builtin_cpu_supports("avx512dq") &&
+               __builtin_cpu_supports("avx512vbmi") &&
+               __builtin_cpu_supports("gfni") && __builtin_cpu_supports("bmi") &&
+               __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
+    }();
+    return available;
+}
+
+}  // namespace
+#endif
+
+Backend best_backend() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    const int forced = forced_backend();
+    if (forced == 1) return Backend::Unavailable;
+    if (forced == 2) return cpu_has_avx2() ? Backend::Avx2 : Backend::Unavailable;
+    if (forced == 3) return cpu_has_avx512() ? Backend::Avx512 : Backend::Unavailable;
+    if (cpu_has_avx512()) return Backend::Avx512;
+    if (cpu_has_avx2()) return Backend::Avx2;
+#else
+    (void)forced_backend();
+#endif
+    return Backend::Unavailable;
+}
+
+const char* backend_name(Backend backend) noexcept {
+    switch (backend) {
+        case Backend::Avx512: return "avx512";
+        case Backend::Avx2: return "avx2";
+        case Backend::Unavailable: return "scalar";
+    }
+    return "scalar";
+}
+
+Result score(const std::uint8_t* pool, std::uint32_t control_index,
+             std::uint32_t output_index, const std::uint8_t* parent_ann,
+             const std::uint8_t* targets, std::uint32_t targets_len,
+             std::uint32_t shift_limit, std::uint32_t parent_shift,
+             const std::uint8_t* public_key, const std::uint8_t* nonce,
+             const std::uint8_t* anchor_tick_digest) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    switch (best_backend()) {
+        case Backend::Avx512:
+            return avx512::score(pool, control_index, output_index, parent_ann, targets,
+                                 targets_len, shift_limit, parent_shift, public_key,
+                                 nonce, anchor_tick_digest);
+        case Backend::Avx2:
+            return avx2::score(pool, control_index, output_index, parent_ann, targets,
+                               targets_len, shift_limit, parent_shift, public_key,
+                               nonce, anchor_tick_digest);
+        case Backend::Unavailable:
+            break;
+    }
+#else
+    (void)pool;
+    (void)control_index;
+    (void)output_index;
+    (void)parent_ann;
+    (void)targets;
+    (void)targets_len;
+    (void)shift_limit;
+    (void)parent_shift;
+    (void)public_key;
+    (void)nonce;
+    (void)anchor_tick_digest;
+#endif
+    return Result{};
+}
+
+}  // namespace glyph::scorer::core_bridge

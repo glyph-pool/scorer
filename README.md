@@ -1,61 +1,97 @@
 # Glyph Pool scorer
 
-Native C++20 re-scoring engine for Glyph Pool's Qubic bpp9000 ant-colony mining. It
+Native C++20 bpp9000 re-scoring engine for Glyph Pool's Qubic ant-colony mining. It
 replays a miner's proposed child network from its parent ANN and returns the same ranking
-inputs the pool needs to accept a share: frame error (`score`), rolling-frame position
-(`shift`), and a packed lower-is-better `ranking_key`.
+inputs the pool needs to accept a share: frame error (`score`, lower is better),
+rolling-frame position (`shift`, higher is better), a packed lower-is-better
+`ranking_key`, and the parent's rating on the same task frames for the depth gate.
 
-**Scaffold status: no implementation yet.** This repository currently contains the build
-system, tooling configuration, container template, and the contracts the pool and miner
-will implement against. There is no scoring code, HTTP handler, CLI, or sidecar in `src/`.
+The scorer only scores. It has no provider credentials, no Qubic node or peer access, no
+task download, no keys, and no funds. The provider's verdict remains authoritative for
+credit.
 
-## Boundary
+## Implemented engine
 
-The scorer scores only.
+The engine is a real deterministic port of the pinned bpp9000 algorithm, not a
+placeholder:
 
-- It does not contact a Qubic node or any mining provider.
-- It does not submit solutions, manage deposits, hold keys, or move funds.
-- It does not decide credit. The provider's verdict is authoritative; the scorer is a
-  deterministic re-computation used by the pool before acknowledging a share.
-- It has no network dependency in sidecar mode and no outbound network access in service
-  mode.
-- It never fetches task artifacts. The caller supplies the canonical task descriptor and
-  the parent ANN.
+- Canonical task descriptor, ANSI/UTF-8-independent MessagePack canonical hash (SHA-256),
+  and fail-closed task-hash verification.
+- Canonical 34,816-byte ANN decode/validate/encode.
+- Canonical nonce rules from the provider context (`algoByte 1`, wiring mode `2`,
+  `L 1..10`, `K 0..kMax`, with `kMax = 255` for the live provider).
+- The full mutation walk: 1,000 steps, `L` mutations/step, explore for `K` steps then
+  exploit, one-step rollback, rolling frame from the parent shift, `advanceThreshold`
+  3504, `shiftLimit = targets_len - 8760`.
+- Runtime-dispatched CPU paths:
+  - **AVX-512** core bit-sliced kernel (F/CD/BW/VL/DQ + VBMI + GFNI).
+  - **AVX2** core kernel.
+  - **Scalar** independent reference port, used when neither SIMD path is safe.
+- The same source and params are used for each path; tests compare scalar against the
+  accelerated kernel on the pinned fixture.
 
-Read [docs/SCORING.md](docs/SCORING.md) for the algorithm boundary and pinned upstream
-commit, [docs/INTERFACE.md](docs/INTERFACE.md) for the HTTP/MessagePack contract, and
-[docs/SIDECAR.md](docs/SIDECAR.md) for the miner's stdio mode.
+The AVX2/AVX-512 kernels and `KangarooTwelve`/Keccak code are vendored from `qubic/core`
+at commit `c0ee814850bbd6f9ffb183ee4bd443ad77ecf16f` (v1.316.0). See
+[THIRD_PARTY.md](THIRD_PARTY.md) and
+[third_party/qubic_core/LICENSE.md](third_party/qubic_core/LICENSE.md).
 
-## Layout
+## Provider facts used by the boundary
 
-```text
-.
-├── CMakeLists.txt              top-level targets, options, install rules
-├── CMakePresets.json           dev/release/asan/tsan/bench/ci presets
-├── cmake/
-│   ├── CompilerWarnings.cmake  shared warning set, optional -Werror
-│   └── Sanitizers.cmake        ASan/UBSan and TSan switches
-├── include/glyph/scorer/       public headers (empty until the engine lands)
-├── src/
-│   ├── core/                   engine library sources (future)
-│   ├── http/                   HTTP decoding/routing/response library (future)
-│   └── cli/                    single glyph-scorer entrypoint: serve and score (future)
-├── tests/                      unit/conformance tests (future)
-├── bench/                      benchmarks (future)
-├── docs/                       interface, sidecar, scoring, and performance contracts
-├── Dockerfile                  multi-stage Debian bookworm build and runtime
-└── THIRD_PARTY.md              upstream pin and license notices
-```
+The live provider context (epoch 243, 2026-12-09) reports:
 
-`src/core`, `src/http`, and `src/cli` are created by the first implementation change. The
-CMake file discovers them with `CONFIGURE_DEPENDS`; until then `glyph::scorer-core` is an
-interface target so configure and CI succeed without fake translation units.
+| Fact | Value |
+| --- | --- |
+| `spectrumDigest` (random-pool seed / `glyph_scorer_init` seed) | `cd106e5d…2a97` |
+| `anchor_tick_digest` (mutation seed input) | `5638a226…f7fb` |
+| identity `publicKey` (passed separately to scoring) | provider assignment `publicKey` |
+| `threshold` | 4350, a maximum error count |
+| `advanceThreshold` | 3504 |
+| `populationThreshold` | 1024 |
+| `nonceRules` | `algoByte 1`, mode 2, `L 1..10`, `kMin 0`, `kMax 255` |
+| task-data `targets` | 8,766 bytes for `shiftLimit 6` (8760 first-frame targets + 6) |
+| root ANN | exactly 34,816 canonical bytes |
+
+The `mining_seed`/`glyph_scorer_init` seed is the provider **spectrum digest**, never the
+identity public key. The public key is a separate 32-byte input to scoring.
+
+`targets` is not assumed to be 8,928 bytes. The descriptor carries `shift_limit` and
+`targets` must be exactly `8760 + shift_limit` bytes. `max_mutations` is the provider
+`nonceRules.kMax` (255). Core's compile-time `numberOfMutations` is 1000, but `K` is one
+nonce byte, so 255 is the reachable bound; the service enforces the provider value and
+documents the discrepancy in [docs/SCORING.md](docs/SCORING.md).
+
+## Interfaces
+
+| Surface | Purpose |
+| --- | --- |
+| `libglyph_scorer.so` / `.dylib` | Stable C ABI loaded by Bun (`bun:ffi`) in the pool and TUI miner. |
+| `glyph-scorer serve` | Optional internal HTTP/MessagePack service on `:4100`. |
+| `glyph-scorer score` | One-shot stdin/file MessagePack request to a MessagePack response. |
+| `glyph-scorer task-hash` | Canonical descriptor hash for a task map. |
+| `glyph-scorer healthcheck` | Docker/ops probe with no curl dependency. |
+
+There is no stdio sidecar. The miner loads the shared library directly. See
+[docs/FFI.md](docs/FFI.md) for the C ABI, ownership, thread-safety, error codes, and Bun
+example; [docs/INTERFACE.md](docs/INTERFACE.md) for HTTP.
+
+The C ABI exposes:
+
+- `glyph_scorer_init(spectrumDigest)` / `glyph_scorer_shutdown()`
+- `glyph_scorer_version()` and `glyph_scorer_cpu_backend()` (`scalar`, `avx2`, `avx512`)
+- `glyph_score` (exact integration ABI), `glyph_score_with_parent`
+- `glyph_score_task` / `glyph_score_task_with_parent` (fail-closed task hash)
+- `glyph_task_hash`, `glyph_scorer_validate_nonce`, `glyph_scorer_validate_ann`,
+  `glyph_scorer_derive_root`
+- `glyph_scorer_is_good_score`, `glyph_scorer_clears_floor`,
+  `glyph_scorer_improves_parent`
+- explicit device selection: `glyph_scorer_capabilities()` and
+  `glyph_scorer_select_backend()` (CPU today; GPU returns
+  `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE`, never a fake result)
 
 ## Build
 
-Requirements: CMake 3.25 or newer, Ninja, and a C++20 compiler (GCC 12+ or Clang 16+ on
-Linux; the Docker image uses the Debian bookworm toolchain). No package manager or
-third-party runtime dependency is used.
+Requirements: CMake 3.25+, Ninja, and a C++20 compiler (GCC 12+ or Clang 16+; Docker uses
+the Debian bookworm toolchain). No runtime package manager dependency.
 
 ```bash
 cmake --preset dev
@@ -63,82 +99,147 @@ cmake --build --preset dev
 ctest --preset dev
 ```
 
-Other presets:
+Release (what miners and the pool load):
 
 ```bash
-cmake --preset release && cmake --build --preset release   # optimized, RelWithDebInfo
-cmake --preset asan && cmake --build --preset asan         # ASan + UBSan
-cmake --preset tsan && cmake --build --preset tsan         # TSan
-cmake --preset ci && cmake --build --preset ci             # CI configuration
+cmake --preset release
+cmake --build --preset release
+# build/release/libglyph_scorer.so, libglyph_scorer.so.1, glyph-scorer
 ```
 
-`compile_commands.json` is written under `build/<preset>/`; point clangd at
-`build/dev/compile_commands.json`. Formatting and static analysis use the checked-in
-`.clang-format` and `.clang-tidy`.
+On macOS the shared library is `libglyph_scorer.dylib`. On Apple silicon the build has
+only the scalar fallback; on Intel Macs it includes AVX2/AVX-512 when the compiler
+supports the flags. The CI also cross-builds an aarch64 library to keep the non-x86 path
+compiling. The two ISA translation units rename the vendored `score_engine` namespace
+(`score_engine_avx2`, `score_engine_avx512`) so their different template layouts never
+merge as COMDATs; `scripts/check_odr.sh` verifies the symbols.
 
-## Test and benchmark
-
-Once `tests/` and `bench/` contain sources:
+## Test
 
 ```bash
-cmake --preset dev && cmake --build --preset dev && ctest --preset dev
+ctest --preset dev
+```
+
+The suite includes:
+
+- Core-derived KangarooTwelve vectors (0..8193 bytes, including the tree path).
+- Provider epoch-243 root ANN SHA-256 vector, which validates pool derivation, K12,
+  `random2`, root material, and the canonical ANN layout against core and the provider.
+- Independent core reference vector for a tiny parameter set and for the production
+  fixture: `score 5690`, `shift 0`, `ranking_key 0xffff163a`, `parent_error 5884`,
+  `parent_shift 0`.
+- Invalid nonce/ANN/task-hash and truncation tests.
+- HTTP/MessagePack contract tests, batch order, status codes, parent fields.
+- Scalar-vs-accelerated equivalence (set `GLYPH_SCORER_SLOW_TESTS=1` for the
+  production-size scalar comparison).
+- C ABI version, backend reporting, GPU-boundary refusal, parent comparison.
+
+Force a path for validation with the same binary:
+
+```bash
+GLYPH_SCORER_FORCE_BACKEND=scalar ctest --preset ci
+GLYPH_SCORER_FORCE_BACKEND=avx2   ctest --preset ci
+GLYPH_SCORER_FORCE_BACKEND=avx512 ctest --preset ci
+```
+
+`GLYPH_SCORER_FORCE_BACKEND` is diagnostic only. Miners get one binary with runtime
+dispatch; they do not choose a build.
+
+## Benchmark
+
+```bash
 cmake --preset bench && cmake --build --preset bench
-./build/bench/glyph-scorer-bench
+./build/bench/glyph-scorer-bench --walks 3
 ```
 
-The test suite is expected to include upstream conformance vectors for the pinned
-bpp9000 version, canonical ANN/nonce checks, and scalar-versus-SIMD equivalence. The
-benchmark plan, input requirements, and reporting rules are in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md). No benchmark numbers exist yet.
+Measured on this repository's host (AMD Ryzen 7 8700G, 8C/16T, Linux 6.18 WSL2, GCC 13,
+release). Epoch-243 provider fixture:
+
+| Path | Pool init | Per walk | Walks/s/core |
+| --- | --- | --- | --- |
+| AVX-512 | 1.26–1.75 s | 0.38–0.55 s | 1.8–2.6 |
+| AVX2 | 1.77 s | 6.66 s | 0.15 |
+| Scalar | 2.39 s | 19.8 s | 0.05 |
+
+These are measurements, not guarantees. The production target is an AVX-512 host; AVX2
+and scalar are correctness fallbacks. The AVX2 path is the vendored core bit-sliced
+kernel; a mutation-parallel/cone-folding AVX2 optimization is future work and is not
+shipped until it is proven bit-exact. Benchmark reporting rules are in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## FFI smoke test
+
+```bash
+cmake --preset release && cmake --build --preset release
+bun examples/ffi/score.mjs
+```
+
+It loads `build/release/libglyph_scorer.so`, initializes with the provider spectrum
+digest, validates a nonce, computes the task hash, scores the epoch-243 fixture, and
+checks `score`, `shift`, `ranking_key`, `parent_error`, `parent_shift`, and
+`improves_parent`.
 
 ## Docker
 
-The image is a two-stage Debian bookworm build: CMake/Ninja in the build stage, a non-root
-runtime with only the installed binary and CA certificates. The service listens on port
-4100 and is checked at `GET /healthz`.
-
 ```bash
-docker build -t glyph-scorer:dev .
-docker run --rm -p 127.0.0.1:4100:4100 --read-only --tmpfs /tmp glyph-scorer:dev
+docker build --build-arg GIT_SHA="$(git rev-parse --short=12 HEAD)" -t glyph-scorer:dev .
+docker run --rm -p 127.0.0.1:4100:4100 --read-only --tmpfs /tmp \
+  --memory=2g glyph-scorer:dev
 ```
 
+The image is a two-stage Debian bookworm build. The runtime installs the CLI and the
+shared library under `/opt/glyph-scorer`, runs as a non-root user, and exposes port 4100.
 The scorer has no authentication and must not be published on a public interface. Publish
 it only on the pool host or a private Docker network; never route `/v1/*` through the
 public tunnel or WAF.
 
-The `CMD` is `glyph-scorer serve --listen 0.0.0.0:4100`. Until `src/http` lands the image
-contains headers but no executable, so this command is the target contract rather than a
-working service. Do not bake secrets into the image; the scorer needs none. For production,
-set a cgroup memory limit that covers the random pool and worker scratch, and pin CPUs as
-described in the performance plan.
+The random pool is approximately 512 MiB. Set a cgroup memory limit that covers the pool,
+worker scratch, and decoded requests; `--memory=2g` is a starting point, not a guarantee.
 
-## Environment
-
-Service-mode configuration (future implementation; defaults are part of the contract):
+## Environment (service mode)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GLYPH_SCORER_LISTEN` | `0.0.0.0:4100` | HTTP listen address |
-| `GLYPH_SCORER_WORKERS` | available CPUs minus one | Scoring worker threads |
+| `GLYPH_SCORER_WORKERS` | CPUs minus one | Scoring worker threads |
 | `GLYPH_SCORER_QUEUE_DEPTH` | `2 * workers` | Bounded admission queue |
-| `GLYPH_SCORER_MAX_BODY_BYTES` | `8388608` | Maximum request body (8 MiB) |
+| `GLYPH_SCORER_MAX_BODY_BYTES` | `8388608` | Maximum request body |
 | `GLYPH_SCORER_BATCH_MAX` | `64` | Maximum items in a batch |
-| `GLYPH_SCORER_POOL_CACHE_ENTRIES` | `1` | Random pools kept resident |
-| `GLYPH_SCORER_DEADLINE_MS` | `30000` | Server-side request deadline ceiling |
-| `GLYPH_SCORER_LOG_LEVEL` | `info` | Log verbosity on stderr |
+| `GLYPH_SCORER_DEADLINE_MS` | `30000` | Server deadline ceiling |
+| `GLYPH_SCORER_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
+| `GLYPH_SCORER_FORCE_BACKEND` | unset | Diagnostic path override; not for production |
 
-Sidecar mode reads no environment variables and requires no secrets. It speaks the framed
-MessagePack contract on stdin/stdout and logs only to stderr.
+The FFI path reads no environment variables except the diagnostic backend override.
+`glyph_scorer_init` returns before scoring starts and derives the pool deterministically.
 
-## CI
+## Layout
 
-`.github/workflows/ci.yml` calls the organization's reusable native workflow
-`glyph-pool/.github/.github/workflows/ci-native.yml@main`. The reusable workflow owns the
-toolchain matrix and artifact upload; this repository owns its presets and test entry
-point.
+```text
+include/glyph/scorer/       public C++ and C ABI headers
+src/core/                   deterministic engine, task/ANN/nonce, SIMD dispatch
+src/abi/                    stable C ABI implementation for bun:ffi
+src/http/                   MessagePack codec, service, HTTP server
+src/cli/                    glyph-scorer serve/score/task-hash/healthcheck
+third_party/qubic_core/     pinned core scoring kernels + licenses + NO_UEFI shims
+tests/                      conformance, contract, ABI tests
+bench/                      release benchmark
+examples/ffi/               Bun FFI example and epoch-243 fixture
+docs/                       scoring, HTTP, FFI, performance, GPU boundary
+```
+
+## GPU boundary
+
+The CPU binary is complete. The ABI reserves a `GLYPH_SCORER_BACKEND_GPU` bit and a
+backend-explicit entry point, but a CPU-only build returns
+`GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE`; there is no fake GPU path. A future CUDA/OpenCL
+backend must produce a byte-identical `(score, shift, ranking_key, parent_error,
+parent_shift)` for the same inputs and must pass the same fixture before
+`glyph_scorer_capabilities()` advertises GPU. See [docs/GPU.md](docs/GPU.md).
 
 ## License
 
-Apache-2.0 for this repository's own contents. The scoring algorithm derives from
-`qubic/core` at a pinned commit with different terms; see [THIRD_PARTY.md](THIRD_PARTY.md)
-and [docs/SCORING.md](docs/SCORING.md). No upstream code is present yet.
+Apache-2.0 for this repository's own contents. The vendored `qubic/core` scoring code and
+its derived port retain the upstream source-available license, including its restrictions
+and the separate MIT notice for `uint128`; see [THIRD_PARTY.md](THIRD_PARTY.md) and
+[third_party/qubic_core/LICENSE.md](third_party/qubic_core/LICENSE.md). That license does
+not relicense Glyph Pool code, and the Apache-2.0 license does not relicense core code.
