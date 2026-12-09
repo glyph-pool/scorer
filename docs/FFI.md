@@ -242,30 +242,62 @@ The library path is `build/release/libglyph_scorer.so` on Linux and
 
 ## Artifacts
 
-Release artifacts contain one library with all compiled CPU paths and runtime dispatch:
+A scorer release is tagged `scorer-v<semver>` and publishes one library per target.
+Every library contains all compiled CPU paths and performs runtime dispatch; there is no
+user-selected AVX2/AVX-512 build.
 
-| Platform | Library | CLI |
-| --- | --- | --- |
-| Linux x86_64 | `libglyph_scorer.so` (+ `.so.1`, `.so.0.1.0`) | `glyph-scorer` |
-| macOS x86_64 | `libglyph_scorer.dylib` | `glyph-scorer` |
-| macOS arm64 | `libglyph_scorer.dylib` (scalar fallback) | `glyph-scorer` |
+| Platform | Library asset | CLI asset | CPU paths |
+| --- | --- | --- | --- |
+| Linux x86_64 | `libglyph_scorer-linux-x64.so` | `glyph-scorer-linux-x64` | AVX-512, AVX2, scalar |
+| Linux aarch64 | `libglyph_scorer-linux-arm64.so` | `glyph-scorer-linux-arm64` | scalar only |
+| macOS x86_64 | `libglyph_scorer-darwin-x64.dylib` | `glyph-scorer-darwin-x64` | AVX-512, AVX2, scalar |
+| macOS arm64 | `libglyph_scorer-darwin-arm64.dylib` | `glyph-scorer-darwin-arm64` | scalar only |
 
-Do not ship separate user-selected AVX2/AVX-512 builds. The same binary reports and selects
-its path.
+The release also contains `SHA256SUMS`, `manifest.json`, `LICENSE`, `THIRD_PARTY.md`, and
+`QUBIC-CORE-LICENSE.md`. `manifest.json` records the version, 12-hex git SHA, ABI version,
+per-platform library/CLI names and SHA-256 values, the runtime CPU dispatch set, and the
+license/third-party notices. AArch64 is scalar-only in this release; there is no NEON
+kernel and the manifest does not claim one.
+
+The library file name inside a Bun install is the platform-local name
+(`libglyph_scorer.so` or `libglyph_scorer.dylib`). The macOS dylib install name is
+`@rpath/libglyph_scorer.dylib`; the miner loads it by absolute path beside its executable,
+so no `DYLD_LIBRARY_PATH` or rpath setup is required.
+
+### Licensing
+
+The Glyph Pool repository code is Apache-2.0, but the x86 scorer compiles vendored
+`qubic/core` scoring kernels. That upstream code is source-available under the
+**Anti-Military License**, not Apache-2.0 and not OSI-approved. Redistributing an x86
+library requires the upstream license text (`QUBIC-CORE-LICENSE.md`), the modification
+notice (`THIRD_PARTY.md`), and compliance with its restrictions. AArch64 and the
+independent scalar fallback do not link the vendored x86 kernels, but the release still
+ships the notices with every asset. See [THIRD_PARTY.md](../THIRD_PARTY.md).
+
+### GPU
+
+This release is CPU-only. `glyph_scorer_capabilities()` returns
+`GLYPH_SCORER_BACKEND_CPU`; GPU selection returns
+`GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE`. A GPU helper is future work and must be bit-exact
+against the CPU paths before it is advertised; see [GPU.md](GPU.md).
 
 ### Packaging into a Bun executable
 
-A distributed miner should embed the platform library inside the Bun binary and extract it
-to a private cache on first run:
+The miner release pipeline downloads the matching scorer asset and installs the library
+beside the Bun binary:
 
-1. Ship one library per target (`linux-x64`, `darwin-x64`, `darwin-arm64`).
-2. Embed the library bytes plus a SHA-256 in the Bun bundle.
-3. On startup, extract to a versioned cache path, verify the checksum, and `dlopen` it
-   with `bun:ffi`. Never load a library from an untrusted writable path without a
-   checksum.
+1. Ship one library per target (`linux-x64`, `linux-arm64`, `darwin-arm64`; `darwin-x64`
+   is available for future miner targets).
+2. Place the platform-local library next to `glyph-miner`
+   (`libglyph_scorer.so` / `libglyph_scorer.dylib`).
+3. The miner resolves `GLYPH_SCORER_LIB`, then the executable directory, then
+   `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}`. It verifies the ABI
+   before use and reports `scorer.unavailable` when none loads; it never fabricates a
+   score.
 4. Select CPU-only, GPU-only, or CPU+GPU with `glyph_scorer_capabilities()` and
    `glyph_scorer_select_backend()`; do not silently downgrade a GPU-only request.
-5. On macOS, sign/notarize the extracted library or the enclosing app bundle. On Linux,
-   mark the cache file `0700` and keep it outside the working directory.
+5. On macOS, the extracted/bundled library inherits the enclosing app or binary signing
+   policy; sign/notarize it with the app bundle. On Linux, install it mode `0755` beside
+   the binary and keep any writable cache copy outside the working directory.
 
 ARM64 currently has the scalar fallback only; a NEON kernel is future work.

@@ -1,0 +1,344 @@
+name: Release scorer
+
+on:
+  push:
+    tags:
+      - "scorer-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scorer-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify scorer tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require scorer-v<semver> on main matching CMake version
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^scorer-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::scorer tags must look like scorer-v0.1.0 or scorer-v0.1.0-beta.1"
+            exit 1
+          fi
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::scorer release tags may only be created from commits on main"
+            exit 1
+          fi
+          TAG_VERSION="${TAG#scorer-v}"
+          BASE_VERSION="${TAG_VERSION%%-*}"
+          PROJECT_VERSION="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]\+\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          if [ -z "$PROJECT_VERSION" ]; then
+            echo "::error::cannot read project VERSION from CMakeLists.txt"
+            exit 1
+          fi
+          if [ "$BASE_VERSION" != "$PROJECT_VERSION" ]; then
+            echo "::error::tag scorer-v$TAG_VERSION does not match CMake project version $PROJECT_VERSION"
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x64
+            library: libglyph_scorer-linux-x64.so
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            library: libglyph_scorer-linux-arm64.so
+          - runner: macos-13
+            platform: darwin-x64
+            library: libglyph_scorer-darwin-x64.dylib
+          - runner: macos-14
+            platform: darwin-arm64
+            library: libglyph_scorer-darwin-arm64.dylib
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ninja-build
+          # Ubuntu 22.04 ships CMake 3.22; the project requires >= 3.25.
+          if ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
+            python3 -m pip install --user "cmake>=3.25"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja
+
+      - name: Configure release
+        run: cmake --preset release -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+
+      - name: Build release
+        run: cmake --build --preset release --parallel
+
+      - name: Package canonical artifacts
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh scripts/package_release.sh "$PLATFORM" build/release dist
+
+      - name: Verify CLI build identifier
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          output="dist/glyph-scorer-${PLATFORM} --version"
+          version="$($output)"
+          echo "$version"
+          case "$version" in
+            glyph-scorer\ *+g"${SHA:0:12}") ;;
+            *) echo "::error::unexpected build identifier: $version"; exit 1 ;;
+          esac
+
+      - name: Set up Bun for the library smoke test
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Verify ABI, version and runtime CPU dispatch
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          LIBRARY: ${{ matrix.library }}
+        run: |
+          cat > dist/smoke.mjs <<'EOF'
+          import { dlopen } from "bun:ffi";
+          const path = process.env.GLYPH_SCORER_LIB;
+          const lib = dlopen(path, {
+            glyph_scorer_version: { args: [], returns: "cstring" },
+            glyph_scorer_abi_version: { args: [], returns: "u32" },
+            glyph_scorer_cpu_backend: { args: [], returns: "cstring" },
+            glyph_scorer_capabilities: { args: [], returns: "u32" },
+          });
+          const abi = lib.symbols.glyph_scorer_abi_version();
+          const backend = lib.symbols.glyph_scorer_cpu_backend();
+          const version = lib.symbols.glyph_scorer_version();
+          const capabilities = lib.symbols.glyph_scorer_capabilities();
+          lib.close();
+          if (abi !== 2) throw new Error(`expected ABI 2, got ${abi}`);
+          if (typeof version !== "string" || !version.startsWith("glyph-scorer ")) {
+            throw new Error(`unreadable version: ${version}`);
+          }
+          if (!["avx512", "avx2", "scalar"].includes(backend)) {
+            throw new Error(`unknown CPU backend: ${backend}`);
+          }
+          if (capabilities !== 1) throw new Error(`CPU-only build must report capabilities=1, got ${capabilities}`);
+          const expected = process.env.PLATFORM;
+          if ((expected === "linux-arm64" || expected === "darwin-arm64") && backend !== "scalar") {
+            throw new Error(`${expected} is scalar-only, reported ${backend}`);
+          }
+          console.log({ version, abi, backend, capabilities });
+          EOF
+          GLYPH_SCORER_LIB="dist/${LIBRARY}" bun dist/smoke.mjs
+
+      - name: Upload scorer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glyph-scorer-${{ matrix.platform }}
+          path: |
+            dist/libglyph_scorer-${{ matrix.platform }}.*
+            dist/glyph-scorer-${{ matrix.platform }}
+          if-no-files-found: error
+
+  release:
+    name: Publish scorer release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums, manifest and notices
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#scorer-v}"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
+
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            case "$platform" in
+              linux-*) ext=so ;;
+              darwin-*) ext=dylib ;;
+            esac
+            test -s "dist/libglyph_scorer-${platform}.${ext}"
+            test -x "dist/glyph-scorer-${platform}"
+          done
+
+          cp LICENSE dist/LICENSE
+          cp THIRD_PARTY.md dist/THIRD_PARTY.md
+          cp third_party/qubic_core/LICENSE.md dist/QUBIC-CORE-LICENSE.md
+
+          cd dist
+          sha256sum \
+            libglyph_scorer-linux-x64.so glyph-scorer-linux-x64 \
+            libglyph_scorer-linux-arm64.so glyph-scorer-linux-arm64 \
+            libglyph_scorer-darwin-x64.dylib glyph-scorer-darwin-x64 \
+            libglyph_scorer-darwin-arm64.dylib glyph-scorer-darwin-arm64 \
+            > SHA256SUMS
+
+          sha() { sha256sum "$1" | cut -d ' ' -f1; }
+          size() { wc -c < "$1" | tr -d ' '; }
+          BASE="https://github.com/${REPOSITORY}/releases/download/${TAG}"
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg gitSha "$COMMIT" \
+            --arg abi "$ABI" \
+            --arg publishedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg base "$BASE" \
+            --arg lxLibSha "$(sha libglyph_scorer-linux-x64.so)" \
+            --arg lxLibSize "$(size libglyph_scorer-linux-x64.so)" \
+            --arg lxCliSha "$(sha glyph-scorer-linux-x64)" \
+            --arg lxCliSize "$(size glyph-scorer-linux-x64)" \
+            --arg laLibSha "$(sha libglyph_scorer-linux-arm64.so)" \
+            --arg laLibSize "$(size libglyph_scorer-linux-arm64.so)" \
+            --arg laCliSha "$(sha glyph-scorer-linux-arm64)" \
+            --arg laCliSize "$(size glyph-scorer-linux-arm64)" \
+            --arg dxLibSha "$(sha libglyph_scorer-darwin-x64.dylib)" \
+            --arg dxLibSize "$(size libglyph_scorer-darwin-x64.dylib)" \
+            --arg dxCliSha "$(sha glyph-scorer-darwin-x64)" \
+            --arg dxCliSize "$(size glyph-scorer-darwin-x64)" \
+            --arg daLibSha "$(sha libglyph_scorer-darwin-arm64.dylib)" \
+            --arg daLibSize "$(size libglyph_scorer-darwin-arm64.dylib)" \
+            --arg daCliSha "$(sha glyph-scorer-darwin-arm64)" \
+            --arg daCliSize "$(size glyph-scorer-darwin-arm64)" \
+            '{
+              schema: 1,
+              product: "glyph-scorer",
+              version: $version,
+              gitSha: $gitSha,
+              abiVersion: ($abi | tonumber),
+              publishedAt: $publishedAt,
+              license: {
+                name: "Apache-2.0",
+                file: "LICENSE",
+                scope: "Glyph Pool repository code"
+              },
+              thirdParty: [
+                {
+                  name: "qubic/core",
+                  license: "Anti-Military source-available (not Apache-2.0, not OSI-approved)",
+                  licenseFile: "QUBIC-CORE-LICENSE.md",
+                  noticeFile: "THIRD_PARTY.md",
+                  note: "Vendored scoring kernels are compiled into the x86 library assets. Notices and restrictions apply."
+                }
+              ],
+              gpu: {
+                status: "unavailable",
+                note: "CPU-only release. The GPU backend is reserved but not advertised and returns GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE."
+              },
+              platforms: {
+                "linux-x64": {
+                  library: "libglyph_scorer-linux-x64.so",
+                  libraryUrl: ($base + "/libglyph_scorer-linux-x64.so"),
+                  librarySha256: $lxLibSha,
+                  librarySize: ($lxLibSize | tonumber),
+                  cli: "glyph-scorer-linux-x64",
+                  cliUrl: ($base + "/glyph-scorer-linux-x64"),
+                  cliSha256: $lxCliSha,
+                  cliSize: ($lxCliSize | tonumber),
+                  cpuDispatch: ["avx512", "avx2", "scalar"],
+                  cpuNote: "One library, runtime dispatch. AVX-512 requires F/CD/BW/VL/DQ/VBMI/GFNI; AVX2 requires AVX2/BMI/BMI2/LZCNT; scalar otherwise."
+                },
+                "linux-arm64": {
+                  library: "libglyph_scorer-linux-arm64.so",
+                  libraryUrl: ($base + "/libglyph_scorer-linux-arm64.so"),
+                  librarySha256: $laLibSha,
+                  librarySize: ($laLibSize | tonumber),
+                  cli: "glyph-scorer-linux-arm64",
+                  cliUrl: ($base + "/glyph-scorer-linux-arm64"),
+                  cliSha256: $laCliSha,
+                  cliSize: ($laCliSize | tonumber),
+                  cpuDispatch: ["scalar"],
+                  cpuNote: "Scalar only. There is no NEON kernel in this release; NEON is future work."
+                },
+                "darwin-x64": {
+                  library: "libglyph_scorer-darwin-x64.dylib",
+                  libraryUrl: ($base + "/libglyph_scorer-darwin-x64.dylib"),
+                  librarySha256: $dxLibSha,
+                  librarySize: ($dxLibSize | tonumber),
+                  cli: "glyph-scorer-darwin-x64",
+                  cliUrl: ($base + "/glyph-scorer-darwin-x64"),
+                  cliSha256: $dxCliSha,
+                  cliSize: ($dxCliSize | tonumber),
+                  cpuDispatch: ["avx512", "avx2", "scalar"],
+                  cpuNote: "One library, runtime dispatch. Dylib install name is @rpath/libglyph_scorer.dylib; the miner dlopen()s it by absolute path."
+                },
+                "darwin-arm64": {
+                  library: "libglyph_scorer-darwin-arm64.dylib",
+                  libraryUrl: ($base + "/libglyph_scorer-darwin-arm64.dylib"),
+                  librarySha256: $daLibSha,
+                  librarySize: ($daLibSize | tonumber),
+                  cli: "glyph-scorer-darwin-arm64",
+                  cliUrl: ($base + "/glyph-scorer-darwin-arm64"),
+                  cliSha256: $daCliSha,
+                  cliSize: ($daCliSize | tonumber),
+                  cpuDispatch: ["scalar"],
+                  cpuNote: "Scalar only. There is no NEON kernel in this release; NEON is future work."
+                }
+              }
+            }' > manifest.json
+
+          jq empty manifest.json
+          test -s SHA256SUMS
+
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#scorer-v}"
+          ARGS=(--title "Glyph Pool scorer $VERSION" --verify-tag)
+          if [[ "$VERSION" == *-* ]]; then
+            ARGS+=(--prerelease)
+          else
+            ARGS+=(--latest)
+          fi
+          gh release create "$TAG" "${ARGS[@]}" \
+            --notes "Scorer $VERSION, ABI 2. CPU-only. The x86 libraries contain AVX-512/AVX2/scalar paths with runtime dispatch; arm64 assets are scalar-only. See manifest.json for per-platform checksums, and THIRD_PARTY.md plus QUBIC-CORE-LICENSE.md for the vendored qubic/core license terms (source-available Anti-Military, not Apache-2.0)." \
+            dist/libglyph_scorer-linux-x64.so \
+            dist/glyph-scorer-linux-x64 \
+            dist/libglyph_scorer-linux-arm64.so \
+            dist/glyph-scorer-linux-arm64 \
+            dist/libglyph_scorer-darwin-x64.dylib \
+            dist/glyph-scorer-darwin-x64 \
+            dist/libglyph_scorer-darwin-arm64.dylib \
+            dist/glyph-scorer-darwin-arm64 \
+            dist/SHA256SUMS \
+            dist/manifest.json \
+            dist/LICENSE \
+            dist/THIRD_PARTY.md \
+            dist/QUBIC-CORE-LICENSE.md

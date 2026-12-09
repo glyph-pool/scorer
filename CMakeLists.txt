@@ -164,6 +164,17 @@ set_target_properties(
 )
 target_compile_definitions(glyph_scorer PRIVATE GLYPH_SCORER_BUILDING=1)
 target_link_libraries(glyph_scorer PRIVATE glyph-scorer-core)
+if(APPLE)
+    # The library is dlopen()ed by absolute path, so this id is informational for
+    # the bundled layout (installer places it beside the miner executable).
+    # Keeping it @rpath-based means a future linked app bundle can embed it.
+    set_target_properties(
+        glyph_scorer
+        PROPERTIES MACOSX_RPATH ON
+                   INSTALL_NAME_DIR "@rpath"
+                   BUILD_WITH_INSTALL_RPATH ON
+    )
+endif()
 
 # HTTP/MessagePack library, used only by the service and CLI.
 file(
