@@ -10,7 +10,8 @@ constexpr std::size_t kStartOffset = kNeighborBytes;
 constexpr std::size_t kLutOffset = kStartOffset + kPopulation;
 
 inline std::uint16_t load_u16_le(const std::uint8_t* p) noexcept {
-    return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[0]) |
+                                      (static_cast<std::uint16_t>(p[1]) << 8));
 }
 
 inline void store_u16_le(std::uint8_t* p, std::uint16_t v) noexcept {

@@ -24,7 +24,7 @@ inline std::uint64_t rotl64(std::uint64_t x, unsigned n) noexcept {
     return n == 0 ? x : ((x << n) | (x >> (64 - n)));
 }
 
-inline std::uint64_t load_le64(const std::uint8_t* p) noexcept {
+[[maybe_unused]] inline std::uint64_t load_le64(const std::uint8_t* p) noexcept {
     return static_cast<std::uint64_t>(p[0]) | (static_cast<std::uint64_t>(p[1]) << 8) |
            (static_cast<std::uint64_t>(p[2]) << 16) |
            (static_cast<std::uint64_t>(p[3]) << 24) |
