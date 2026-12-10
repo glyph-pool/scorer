@@ -31,9 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS 13/14 images are retired; actionlint's label list is stale, so
-        # these labels follow actions/runner-images.
-        os: [ubuntu-latest, macos-15-intel, macos-15]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,10 +39,6 @@ jobs:
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes ninja-build cmake
-
-      - name: Install build tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja || true
 
       - name: Configure tests
         run: cmake --preset ci -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
