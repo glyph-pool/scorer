@@ -60,3 +60,4 @@ Thumbs.db
 
 # Release packaging output
 /dist/
+/build-win/
