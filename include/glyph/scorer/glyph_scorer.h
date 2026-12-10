@@ -248,6 +248,20 @@ GLYPH_SCORER_API int32_t glyph_scorer_score_batch_active(
     const uint8_t* public_key, const uint8_t* nonces, size_t nonce_count,
     const uint8_t* anchor_digest, uint32_t* out_errors, uint32_t* out_shifts,
     char* error, size_t error_len);
+/* Structure of a canonical ANN under the active context: backward closure of
+ * the control neuron, the output's readout cone outside it, the core slots
+ * that read the output, and the free-neuron count. */
+GLYPH_SCORER_API int32_t glyph_scorer_ann_shape(
+    const uint8_t* ann, size_t ann_len, uint32_t* out_core, uint32_t* out_cone,
+    uint32_t* out_readers, uint32_t* out_coupled, uint32_t* out_free, char* error,
+    size_t error_len);
+/* Exact single-rewire probes under the active context. Every candidate is
+ * walked by the CPU reference engine. */
+GLYPH_SCORER_API int32_t glyph_scorer_probe(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_errors, uint32_t* out_shifts, char* error, size_t error_len);
 
 /* Derives the canonical root ANN for a public key under a context's seed. */
 GLYPH_SCORER_API int32_t glyph_scorer_derive_root(

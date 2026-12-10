@@ -18,6 +18,14 @@
 #include "glyph/scorer/task.hpp"
 #include "glyph/scorer/version.hpp"
 
+namespace glyph::scorer {
+bool probe_rewires(const Context& context, const std::uint8_t* targets,
+                   std::size_t targets_len, std::uint32_t shift_limit,
+                   const std::uint8_t* parent_ann, std::uint32_t parent_shift,
+                   const std::uint32_t* slots, const std::uint32_t* targets_neurons,
+                   std::size_t count, std::uint32_t* errors, std::uint32_t* shifts);
+}
+
 #if defined(GLYPH_SCORER_ENABLE_CUDA)
 namespace glyph::scorer::cuda {
 bool available();
@@ -701,4 +709,98 @@ extern "C" int32_t glyph_scorer_score_batch(
     write_error(error, error_len, "GPU backend is not available in this build");
     return GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE;
 #endif
+}
+
+extern "C" int32_t glyph_scorer_ann_shape(
+    const uint8_t* ann, size_t ann_len, uint32_t* out_core, uint32_t* out_cone,
+    uint32_t* out_readers, uint32_t* out_coupled, uint32_t* out_free, char* error,
+    size_t error_len) {
+    if (out_core == nullptr || out_cone == nullptr || out_readers == nullptr ||
+        out_coupled == nullptr || out_free == nullptr) {
+        write_error(error, error_len, "shape outputs are null");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    *out_core = 0;
+    *out_cone = 0;
+    *out_readers = 0;
+    *out_coupled = 0;
+    *out_free = 0;
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (glyph_scorer_validate_ann(ann, ann_len, error, error_len) != GLYPH_SCORER_OK) {
+        return GLYPH_SCORER_ERR_ANN;
+    }
+    constexpr uint32_t kPopulation = 1024;
+    constexpr uint32_t kNeighbors = 3;
+    const auto* sources = reinterpret_cast<const uint16_t*>(ann);
+    const uint32_t control = context->control_index();
+    const uint32_t output = context->output_index();
+    auto closure = [&](uint32_t start, const std::array<bool, kPopulation>* stop) {
+        std::array<bool, kPopulation> seen{};
+        std::array<uint32_t, kPopulation> stack{};
+        size_t top = 0;
+        seen[start] = true;
+        stack[top++] = start;
+        while (top > 0) {
+            const uint32_t neuron = stack[--top];
+            for (uint32_t k = 0; k < kNeighbors; ++k) {
+                const uint32_t source = sources[neuron * kNeighbors + k];
+                if ((stop == nullptr || !(*stop)[source]) && !seen[source]) {
+                    seen[source] = true;
+                    stack[top++] = source;
+                }
+            }
+        }
+        uint32_t count = 0;
+        for (bool value : seen) count += value ? 1 : 0;
+        return std::pair{seen, count};
+    };
+    const auto core = closure(control, nullptr);
+    const auto cone_full = closure(output, &core.first);
+    const uint32_t cone = cone_full.second;
+    uint32_t readers = 0;
+    for (uint32_t n = 0; n < kPopulation; ++n) {
+        if (!core.first[n]) continue;
+        for (uint32_t k = 0; k < kNeighbors; ++k) {
+            if (sources[n * kNeighbors + k] == output) ++readers;
+        }
+    }
+    *out_core = core.second;
+    *out_cone = cone;
+    *out_readers = readers;
+    *out_coupled = core.first[output] ? 1u : 0u;
+    *out_free = kPopulation - core.second - cone;
+    return GLYPH_SCORER_OK;
+}
+
+extern "C" int32_t glyph_scorer_probe(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_errors, uint32_t* out_shifts, char* error, size_t error_len) {
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (targets == nullptr || parent_ann == nullptr || slots == nullptr ||
+        targets_neurons == nullptr || out_errors == nullptr || out_shifts == nullptr ||
+        count == 0 || count > 64) {
+        write_error(error, error_len, "probe arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES ||
+        glyph_scorer_validate_ann(parent_ann, parent_ann_len, error, error_len) != GLYPH_SCORER_OK) {
+        return GLYPH_SCORER_ERR_ANN;
+    }
+    if (!glyph::scorer::probe_rewires(*context, targets, targets_len, shift_limit,
+                                      parent_ann, parent_shift, slots, targets_neurons,
+                                      count, out_errors, out_shifts)) {
+        write_error(error, error_len, "probe could not rate every rewire");
+        return GLYPH_SCORER_ERR_INTERNAL;
+    }
+    return GLYPH_SCORER_OK;
 }
