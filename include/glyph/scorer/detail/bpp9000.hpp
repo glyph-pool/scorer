@@ -2,7 +2,8 @@
 
 // Deterministic scalar bpp9000 engine, templated on the pinned parameter set so
 // tests can exercise the same code with small parameters. The production
-// instantiation is non-template and lives in src/core/bpp9000.cpp.
+// instantiation is ProductionEngine at the bottom of this header, used by
+// src/core/scorer.cpp for the scalar path.
 //
 // Algorithm source: qubic/core v1.316.0 src/mining/score_bpp9000.h and its
 // independent reference test/score_bpp9000_reference.h. The rolling-frame
@@ -174,6 +175,25 @@ class Bpp9000Engine {
         std::memcpy(out_.data(), initial_.data(), static_cast<std::size_t>(kPopulation));
     }
     void tick_for_test() noexcept { tick(); }
+    // Scalar output collector used to build a high-acceptance/worst-shift
+    // differential fixture. Returns up to count emitted output trits.
+    [[nodiscard]] std::vector<std::uint8_t> collect_outputs_for_test(
+        std::uint64_t count) {
+        std::vector<std::uint8_t> outputs;
+        outputs.reserve(static_cast<std::size_t>(count));
+        std::memcpy(out_.data(), initial_.data(), static_cast<std::size_t>(kPopulation));
+        std::uint64_t ticks = 0;
+        while (outputs.size() < count) {
+            ++ticks;
+            if (ticks >= kMaxTicks) break;
+            std::memcpy(prev_.data(), out_.data(), static_cast<std::size_t>(kPopulation));
+            tick_scalar_body();
+            if (out_[control_index_] != 2) {
+                outputs.push_back(out_[output_index_]);
+            }
+        }
+        return outputs;
+    }
     void mutate_for_test(std::uint32_t mode, std::uint64_t seed) noexcept {
         mutate(mode, seed);
     }
@@ -255,6 +275,10 @@ class Bpp9000Engine {
             return;
         }
 #endif
+        tick_scalar_body();
+    }
+
+    void tick_scalar_body() noexcept {
         for (std::uint64_t n = 0; n < kPopulation; ++n) {
             const std::uint64_t base = n * kNeighbors;
             const std::uint64_t t0 = prev_[neighbor_[base + 0]];

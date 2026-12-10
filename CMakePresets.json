@@ -37,6 +37,7 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "GLYPH_SCORER_BUILD_TESTS": "OFF",
         "GLYPH_SCORER_BUILD_BENCH": "OFF",
+        "GLYPH_SCORER_REPRODUCIBLE": "ON",
         "GLYPH_SCORER_WARNINGS_AS_ERRORS": "ON"
       }
     },

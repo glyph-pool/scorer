@@ -105,8 +105,8 @@ ScoreResult score_walk(const Context& context, const WalkRequest& request) {
             ann_bytes.data(), request.targets.data(),
             static_cast<std::uint32_t>(request.targets.size()), request.shift_limit,
             request.parent_shift, request.public_key.data(), request.nonce.data(),
-            request.anchor_tick_digest.data());
-        if (request.deadline.expired()) {
+            request.anchor_tick_digest.data(), request.deadline);
+        if (core.deadline_hit || request.deadline.expired()) {
             return make_error(ScoreStatus::DeadlineExceeded, "walk exceeded its deadline");
         }
         if (!core.ok) {

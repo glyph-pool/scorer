@@ -14,6 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflows:
+    name: workflows
+    uses: glyph-pool/.github/.github/workflows/workflow-lint.yml@main
+
   native:
     name: native
     uses: glyph-pool/.github/.github/workflows/ci-native.yml@main
@@ -23,10 +27,13 @@ jobs:
 
   artifacts:
     name: release-${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-13, macos-14]
+        # macOS 13/14 images are retired; actionlint's label list is stale, so
+        # these labels follow actions/runner-images.
+        os: [ubuntu-latest, macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +55,10 @@ jobs:
       - name: Test automatic dispatch
         run: ctest --preset ci --output-on-failure
 
+      - name: Slow differential tests (Linux)
+        if: runner.os == 'Linux'
+        run: GLYPH_SCORER_SLOW_TESTS=1 ctest --preset ci --output-on-failure
+
       - name: Test each forced CPU path (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -65,6 +76,21 @@ jobs:
       - name: Verify per-ISA template symbols (Linux)
         if: runner.os == 'Linux'
         run: bash scripts/check_odr.sh build/release/libglyph_scorer.so
+
+      - name: Configure benchmarks (Linux)
+        if: runner.os == 'Linux'
+        run: >
+          cmake --preset bench
+          -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+          -DGLYPH_SCORER_WARNINGS_AS_ERRORS=ON
+
+      - name: Build benchmarks (Linux)
+        if: runner.os == 'Linux'
+        run: cmake --build --preset bench --parallel
+
+      - name: Benchmark smoke (Linux)
+        if: runner.os == 'Linux'
+        run: ./build/bench/glyph-scorer-bench --high-shift --shift 2 --walks 1
 
       - name: Upload release library and CLI
         uses: actions/upload-artifact@v4

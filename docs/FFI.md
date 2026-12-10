@@ -1,8 +1,8 @@
 # Shared-library C ABI (Bun `bun:ffi`)
 
-The miner and the pool load `libglyph_scorer.so` (Linux) or `libglyph_scorer.dylib`
-(macOS) directly. There is no subprocess, no stdio sidecar, no framing layer, and no
-socket. The header is [`include/glyph/scorer/glyph_scorer.h`](../include/glyph/scorer/glyph_scorer.h).
+The TUI miner loads `libglyph_scorer.so` (Linux) or `libglyph_scorer.dylib` (macOS) directly
+over `bun:ffi`. The pool does **not** load the library: it calls the scorer's HTTP service. There
+is no subprocess, no stdio sidecar, no framing layer, and no socket on the FFI path. The header is [`include/glyph/scorer/glyph_scorer.h`](../include/glyph/scorer/glyph_scorer.h).
 
 ## ABI version
 
@@ -68,7 +68,9 @@ One binary contains all compiled paths. Runtime dispatch selects:
 2. **AVX2** when the CPU exposes AVX2, BMI, BMI2, LZCNT.
 3. **Scalar** otherwise.
 
-`glyph_scorer_cpu_backend()` returns `"avx512"`, `"avx2"`, or `"scalar"`.
+`glyph_scorer_cpu_backend()` returns `"avx512"`, `"avx2"`, or `"scalar"`. The AVX2 path
+uses a single-replay sliding advance on the gather tick; the AVX-512 path requires
+VBMI+GFNI. A CPU with AVX-512BW/DQ/VL but no VBMI/GFNI reports `avx2`.
 `glyph_scorer_cpu_feature_mask()` returns bits: `1` scalar, `2` AVX2, `4` AVX-512.
 `GLYPH_SCORER_FORCE_BACKEND=scalar|avx2|avx512` is a diagnostic override for validating one
 binary on every path. Miners do not choose a build or a backend in production.
@@ -79,7 +81,7 @@ reference triple.
 
 ## Scoring functions
 
-The exact integration ABI requested by the pool/miner is:
+The exact integration ABI requested by the miner is:
 
 ```c
 const char* glyph_scorer_version(void);
@@ -244,7 +246,8 @@ The library path is `build/release/libglyph_scorer.so` on Linux and
 
 A scorer release is tagged `scorer-v<semver>` and publishes one library per target.
 Every library contains all compiled CPU paths and performs runtime dispatch; there is no
-user-selected AVX2/AVX-512 build.
+user-selected AVX2/AVX-512 build. See [RELEASE.md](RELEASE.md) for the tag/version contract,
+workflow, manifest fields, and macOS install name.
 
 | Platform | Library asset | CLI asset | CPU paths |
 | --- | --- | --- | --- |
@@ -255,9 +258,11 @@ user-selected AVX2/AVX-512 build.
 
 The release also contains `SHA256SUMS`, `manifest.json`, `LICENSE`, `THIRD_PARTY.md`, and
 `QUBIC-CORE-LICENSE.md`. `manifest.json` records the version, 12-hex git SHA, ABI version,
-per-platform library/CLI names and SHA-256 values, the runtime CPU dispatch set, and the
-license/third-party notices. AArch64 is scalar-only in this release; there is no NEON
-kernel and the manifest does not claim one.
+per-platform library/CLI names, SHA-256 values and `librarySoname`, the runtime CPU
+dispatch set, and the license/third-party notices. On Linux the SONAME is
+`libglyph_scorer.so.<ABI>`; the macOS install name is `@rpath/libglyph_scorer.dylib`.
+AArch64 is scalar-only in this release; there is no NEON kernel and the manifest does not
+claim one.
 
 The library file name inside a Bun install is the platform-local name
 (`libglyph_scorer.so` or `libglyph_scorer.dylib`). The macOS dylib install name is

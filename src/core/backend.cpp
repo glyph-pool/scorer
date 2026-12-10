@@ -23,12 +23,16 @@ const char* backend_name(Backend backend) noexcept {
 }
 
 std::uint32_t available_backend_mask() noexcept {
+    // Hardware + compiled capability, independent of the diagnostic
+    // GLYPH_SCORER_FORCE_BACKEND override: this is the feature report, not the
+    // selection (active_backend() is the selection).
     std::uint32_t mask = kBackendScalar;
-    const core_bridge::Backend best = core_bridge::best_backend();
-    if (best == core_bridge::Backend::Avx2 || best == core_bridge::Backend::Avx512) {
+    if (core_bridge::backend_available(core_bridge::Backend::Avx2)) {
         mask |= kBackendAvx2;
     }
-    if (best == core_bridge::Backend::Avx512) mask |= kBackendAvx512;
+    if (core_bridge::backend_available(core_bridge::Backend::Avx512)) {
+        mask |= kBackendAvx512;
+    }
     return mask;
 }
 

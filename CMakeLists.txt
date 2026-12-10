@@ -18,6 +18,11 @@ option(GLYPH_SCORER_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(GLYPH_SCORER_ENABLE_SANITIZERS "Build with ASan/UBSan or TSan" OFF)
 option(GLYPH_SCORER_BUILD_TESTS "Build the scorer test suite" ON)
 option(GLYPH_SCORER_BUILD_BENCH "Build the scorer benchmarks" OFF)
+option(
+    GLYPH_SCORER_REPRODUCIBLE
+    "Rewrite embedded source/build paths so artifacts do not depend on the build directory"
+    OFF
+)
 
 set(GLYPH_SCORER_SANITIZER
     "address,undefined"
@@ -47,6 +52,23 @@ endif()
 set(GLYPH_SCORER_VERSION_STRING "${PROJECT_VERSION}+g${GLYPH_SCORER_GIT_SHA}")
 message(STATUS "glyph-scorer build identifier: ${GLYPH_SCORER_VERSION_STRING}")
 
+# The C ABI version in the public header is the single source of truth for the
+# shared-library SONAME (libglyph_scorer.so.<ABI> on Linux). Read it here so a
+# header bump cannot leave the SONAME behind.
+file(
+    STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/glyph/scorer/glyph_scorer.h"
+    GLYPH_SCORER_ABI_DEFINE
+    REGEX "^#define[ \t]+GLYPH_SCORER_ABI_VERSION[ \t]+[0-9]+u?"
+)
+if(NOT GLYPH_SCORER_ABI_DEFINE)
+    message(FATAL_ERROR "glyph-scorer: cannot read GLYPH_SCORER_ABI_VERSION from glyph_scorer.h")
+endif()
+string(
+    REGEX REPLACE "^#define[ \t]+GLYPH_SCORER_ABI_VERSION[ \t]+([0-9]+)u?" "\\1"
+    GLYPH_SCORER_ABI_VERSION "${GLYPH_SCORER_ABI_DEFINE}"
+)
+message(STATUS "glyph-scorer C ABI: ${GLYPH_SCORER_ABI_VERSION}")
+
 find_package(Threads REQUIRED)
 
 add_library(glyph-scorer-options INTERFACE)
@@ -62,6 +84,18 @@ target_compile_definitions(
     INTERFACE GLYPH_SCORER_VERSION_STRING="${GLYPH_SCORER_VERSION_STRING}"
 )
 target_link_libraries(glyph-scorer-options INTERFACE Threads::Threads)
+
+# Debug/source paths otherwise embed the absolute checkout and build directories,
+# which makes otherwise-identical artifacts differ between build trees. GCC and
+# Clang both accept -ffile-prefix-map (it covers __FILE__, debug info, and the
+# DW_AT_comp_dir that the compiler records from its working directory).
+if(GLYPH_SCORER_REPRODUCIBLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+        glyph-scorer-options
+        INTERFACE "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+                  "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=."
+    )
+endif()
 
 glyph_scorer_set_warnings(glyph-scorer-options INTERFACE)
 if(GLYPH_SCORER_WARNINGS_AS_ERRORS)
@@ -158,7 +192,7 @@ set_target_properties(
                POSITION_INDEPENDENT_CODE ON
                OUTPUT_NAME glyph_scorer
                VERSION "${PROJECT_VERSION}"
-               SOVERSION 1
+               SOVERSION "${GLYPH_SCORER_ABI_VERSION}"
                CXX_VISIBILITY_PRESET hidden
                VISIBILITY_INLINES_HIDDEN ON
 )

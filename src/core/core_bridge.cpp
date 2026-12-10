@@ -12,7 +12,14 @@ Result score(const std::uint8_t* pool, std::uint32_t control_index,
              const std::uint8_t* targets, std::uint32_t targets_len,
              std::uint32_t shift_limit, std::uint32_t parent_shift,
              const std::uint8_t* public_key, const std::uint8_t* nonce,
-             const std::uint8_t* anchor_tick_digest) noexcept;
+             const std::uint8_t* anchor_tick_digest, const Deadline& deadline) noexcept;
+Result score_legacy(const std::uint8_t* pool, std::uint32_t control_index,
+                    std::uint32_t output_index, const std::uint8_t* parent_ann,
+                    const std::uint8_t* targets, std::uint32_t targets_len,
+                    std::uint32_t shift_limit, std::uint32_t parent_shift,
+                    const std::uint8_t* public_key, const std::uint8_t* nonce,
+                    const std::uint8_t* anchor_tick_digest,
+                    const Deadline& deadline) noexcept;
 }  // namespace avx2
 
 namespace avx512 {
@@ -21,7 +28,7 @@ Result score(const std::uint8_t* pool, std::uint32_t control_index,
              const std::uint8_t* targets, std::uint32_t targets_len,
              std::uint32_t shift_limit, std::uint32_t parent_shift,
              const std::uint8_t* public_key, const std::uint8_t* nonce,
-             const std::uint8_t* anchor_tick_digest) noexcept;
+             const std::uint8_t* anchor_tick_digest, const Deadline& deadline) noexcept;
 }  // namespace avx512
 #endif
 
@@ -101,21 +108,22 @@ Result score(const std::uint8_t* pool, std::uint32_t control_index,
              const std::uint8_t* targets, std::uint32_t targets_len,
              std::uint32_t shift_limit, std::uint32_t parent_shift,
              const std::uint8_t* public_key, const std::uint8_t* nonce,
-             const std::uint8_t* anchor_tick_digest) noexcept {
+             const std::uint8_t* anchor_tick_digest, const Deadline& deadline) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
     switch (best_backend()) {
         case Backend::Avx512:
             return avx512::score(pool, control_index, output_index, parent_ann, targets,
                                  targets_len, shift_limit, parent_shift, public_key,
-                                 nonce, anchor_tick_digest);
+                                 nonce, anchor_tick_digest, deadline);
         case Backend::Avx2:
             return avx2::score(pool, control_index, output_index, parent_ann, targets,
                                targets_len, shift_limit, parent_shift, public_key,
-                               nonce, anchor_tick_digest);
+                               nonce, anchor_tick_digest, deadline);
         case Backend::Unavailable:
             break;
     }
 #else
+    (void)deadline;
     (void)pool;
     (void)control_index;
     (void)output_index;
@@ -127,6 +135,79 @@ Result score(const std::uint8_t* pool, std::uint32_t control_index,
     (void)public_key;
     (void)nonce;
     (void)anchor_tick_digest;
+#endif
+    return Result{};
+}
+
+Result score_legacy_avx2(const std::uint8_t* pool, std::uint32_t control_index,
+                          std::uint32_t output_index, const std::uint8_t* parent_ann,
+                          const std::uint8_t* targets, std::uint32_t targets_len,
+                          std::uint32_t shift_limit, std::uint32_t parent_shift,
+                          const std::uint8_t* public_key, const std::uint8_t* nonce,
+                          const std::uint8_t* anchor_tick_digest,
+                          const Deadline& deadline) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!cpu_has_avx2()) return Result{};
+    return avx2::score_legacy(pool, control_index, output_index, parent_ann, targets,
+                              targets_len, shift_limit, parent_shift, public_key, nonce,
+                              anchor_tick_digest, deadline);
+#else
+    (void)pool; (void)control_index; (void)output_index; (void)parent_ann;
+    (void)targets; (void)targets_len; (void)shift_limit; (void)parent_shift;
+    (void)public_key; (void)nonce; (void)anchor_tick_digest; (void)deadline;
+    return Result{};
+#endif
+}
+
+bool backend_available(Backend backend) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    switch (backend) {
+        case Backend::Avx512: return cpu_has_avx512();
+        case Backend::Avx2: return cpu_has_avx2();
+        case Backend::Unavailable: return false;
+    }
+#endif
+    (void)backend;
+    return false;
+}
+
+Result score_with_backend(Backend backend, const std::uint8_t* pool,
+                          std::uint32_t control_index, std::uint32_t output_index,
+                          const std::uint8_t* parent_ann,
+                          const std::uint8_t* targets, std::uint32_t targets_len,
+                          std::uint32_t shift_limit, std::uint32_t parent_shift,
+                          const std::uint8_t* public_key, const std::uint8_t* nonce,
+                          const std::uint8_t* anchor_tick_digest,
+                          const Deadline& deadline) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    switch (backend) {
+        case Backend::Avx512:
+            if (!cpu_has_avx512()) return Result{};
+            return avx512::score(pool, control_index, output_index, parent_ann, targets,
+                                 targets_len, shift_limit, parent_shift, public_key,
+                                 nonce, anchor_tick_digest, deadline);
+        case Backend::Avx2:
+            if (!cpu_has_avx2()) return Result{};
+            return avx2::score(pool, control_index, output_index, parent_ann, targets,
+                               targets_len, shift_limit, parent_shift, public_key,
+                               nonce, anchor_tick_digest, deadline);
+        case Backend::Unavailable:
+            return Result{};
+    }
+#else
+    (void)backend;
+    (void)pool;
+    (void)control_index;
+    (void)output_index;
+    (void)parent_ann;
+    (void)targets;
+    (void)targets_len;
+    (void)shift_limit;
+    (void)parent_shift;
+    (void)public_key;
+    (void)nonce;
+    (void)anchor_tick_digest;
+    (void)deadline;
 #endif
     return Result{};
 }

@@ -25,7 +25,7 @@ placeholder:
   3504, `shiftLimit = targets_len - 8760`.
 - Runtime-dispatched CPU paths:
   - **AVX-512** core bit-sliced kernel (F/CD/BW/VL/DQ + VBMI + GFNI).
-  - **AVX2** core kernel.
+  - **AVX2** core gather kernel with the single-replay sliding advance.
   - **Scalar** independent reference port, used when neither SIMD path is safe.
 - The same source and params are used for each path; tests compare scalar against the
   accelerated kernel on the pinned fixture.
@@ -64,8 +64,8 @@ documents the discrepancy in [docs/SCORING.md](docs/SCORING.md).
 
 | Surface | Purpose |
 | --- | --- |
-| `libglyph_scorer.so` / `.dylib` | Stable C ABI loaded by Bun (`bun:ffi`) in the pool and TUI miner. |
-| `glyph-scorer serve` | Optional internal HTTP/MessagePack service on `:4100`. |
+| `libglyph_scorer.so` / `.dylib` | Stable C ABI loaded by Bun (`bun:ffi`) in the TUI miner. The pool calls the HTTP service instead. |
+| `glyph-scorer serve` | Internal HTTP/MessagePack service on `:4100`, used by the pool. |
 | `glyph-scorer score` | One-shot stdin/file MessagePack request to a MessagePack response. |
 | `glyph-scorer task-hash` | Canonical descriptor hash for a task map. |
 | `glyph-scorer healthcheck` | Docker/ops probe with no curl dependency. |
@@ -99,12 +99,12 @@ cmake --build --preset dev
 ctest --preset dev
 ```
 
-Release (what miners and the pool load):
+Release (the library miners load and the service the pool calls):
 
 ```bash
 cmake --preset release
 cmake --build --preset release
-# build/release/libglyph_scorer.so, libglyph_scorer.so.1, glyph-scorer
+# build/release/libglyph_scorer.so, libglyph_scorer.so.2 (SONAME), glyph-scorer
 ```
 
 On macOS the shared library is `libglyph_scorer.dylib`. On Apple silicon the build has
@@ -130,8 +130,9 @@ The suite includes:
   `parent_shift 0`.
 - Invalid nonce/ANN/task-hash and truncation tests.
 - HTTP/MessagePack contract tests, batch order, status codes, parent fields.
-- Scalar-vs-accelerated equivalence (set `GLYPH_SCORER_SLOW_TESTS=1` for the
-  production-size scalar comparison).
+- Scalar-vs-accelerated equivalence, AVX2 rolling-vs-legacy, a small-parameter
+  frame-by-frame oracle for the rolling advance, and the high-acceptance/worst-shift
+  plus mid-slide-wrap differentials under `GLYPH_SCORER_SLOW_TESTS=1`.
 - C ABI version, backend reporting, GPU-boundary refusal, parent comparison.
 
 Force a path for validation with the same binary:
@@ -140,6 +141,7 @@ Force a path for validation with the same binary:
 GLYPH_SCORER_FORCE_BACKEND=scalar ctest --preset ci
 GLYPH_SCORER_FORCE_BACKEND=avx2   ctest --preset ci
 GLYPH_SCORER_FORCE_BACKEND=avx512 ctest --preset ci
+GLYPH_SCORER_SLOW_TESTS=1 ctest --preset ci   # scalar/legacy high-cost differentials
 ```
 
 `GLYPH_SCORER_FORCE_BACKEND` is diagnostic only. Miners get one binary with runtime
@@ -158,13 +160,20 @@ release). Epoch-243 provider fixture:
 | Path | Pool init | Per walk | Walks/s/core |
 | --- | --- | --- | --- |
 | AVX-512 | 1.26–1.75 s | 0.38–0.55 s | 1.8–2.6 |
-| AVX2 | 1.77 s | 6.66 s | 0.15 |
+| AVX2 | 1.1–2.1 s | 8.3–9.0 s | 0.11–0.12 |
 | Scalar | 2.39 s | 19.8 s | 0.05 |
 
 These are measurements, not guarantees. The production target is an AVX-512 host; AVX2
-and scalar are correctness fallbacks. The AVX2 path is the vendored core bit-sliced
-kernel; a mutation-parallel/cone-folding AVX2 optimization is future work and is not
-shipped until it is proven bit-exact. Benchmark reporting rules are in
+and scalar are correctness fallbacks. The AVX2 path grades the frame while it replays it
+(core's AVX-512 `advanceShift` ring algorithm on the AVX2 gather tick): one replay per
+mutation instead of one replay per frame. On the provider fixture, where candidates fail
+at frame 0, rolling and the retained frame-by-frame path measure the same (8.3 s/walk);
+on the high-acceptance fixture (`shift_limit=168`) rolling is ~8.7 s/walk, while the
+frame-by-frame path would need `shift_limit+1` replays per mutation (about 28 minutes at
+168), so the benchmark refuses `--legacy` above `--shift 8`. A mutation-parallel/
+cone-folding AVX2 kernel is future work and is not shipped until it is proven bit-exact.
+AVX-512BW-only CPUs (no VBMI/GFNI) fall back to AVX2; ARM uses scalar until a NEON kernel
+is validated. Benchmark reporting rules are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## FFI smoke test

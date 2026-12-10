@@ -1,4 +1,5 @@
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -96,6 +97,23 @@ glyph::scorer::TaskDescriptor provider_task(std::span<const std::uint8_t> target
     task.max_mutations = 255;
     task.targets = targets;
     return task;
+}
+
+// The root network's own emitted trits. Using them as targets makes the parent
+// master every graded frame, which is how the high-acceptance fixtures reach
+// the shift cap.
+std::vector<std::uint8_t> root_outputs(const glyph::scorer::Context& context,
+                                       const glyph::scorer::Ann& root,
+                                       std::uint64_t count) {
+    glyph::scorer::detail::ProductionEngine collector;
+    collector.configure(&context.pool(), context.control_index(),
+                        context.output_index());
+    glyph::scorer::detail::ProductionBasicAnn basic;
+    basic.neighbor = root.neighbor;
+    basic.initial = root.initial;
+    basic.lut = root.lut;
+    collector.expand(basic);
+    return collector.collect_outputs_for_test(count);
 }
 
 void test_k12() {
@@ -440,6 +458,10 @@ void test_tiny_walk() {
 // AVX-512 kernel takes ~2.4 s for 1,000 timed-out rollouts; skip the slower
 // fallbacks in this test (the scalar jam above covers continuation).
 void test_core_jammed_control_sentinel() {
+    if (std::getenv("GLYPH_SCORER_SLOW_TESTS") == nullptr) {
+        std::fprintf(stderr, "skip core jam sentinel (set GLYPH_SCORER_SLOW_TESTS=1)\n");
+        return;
+    }
     if (glyph::scorer::active_backend() != glyph::scorer::Backend::Avx512) {
         std::fprintf(stderr, "skip core jam sentinel on non-avx512 backend\n");
         return;
@@ -461,10 +483,412 @@ void test_core_jammed_control_sentinel() {
         context->pool().bytes(), context->control_index(), context->output_index(),
         ann_bytes.data(), targets.data(), static_cast<std::uint32_t>(targets.size()),
         6, 0, glyph::scorer::fixtures::kProviderPublicKey.data(), nonce.data(),
-        glyph::scorer::fixtures::kProviderAnchorDigest.data());
+        glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+        glyph::scorer::Deadline::none());
     CHECK(!result.ok);
     CHECK_EQ(result.parent_error, 0xFFFFFFFFU);
     CHECK_EQ(result.parent_shift, 0U);
+}
+
+// High-acceptance / worst-shift differential fixture: targets are the parent's
+// own output stream, so the parent clears every frame and advances to the shift
+// cap (168). The rolling AVX2 advance must match scalar and AVX-512 exactly.
+void test_high_acceptance_worst_shift() {
+    if (std::getenv("GLYPH_SCORER_SLOW_TESTS") == nullptr) {
+        std::fprintf(stderr,
+                     "skip high-acceptance/worst-shift differential "
+                     "(set GLYPH_SCORER_SLOW_TESTS=1)\n");
+        return;
+    }
+    const auto context = shared_context();
+    const auto root = glyph::scorer::derive_root_ann(
+        *context, glyph::scorer::fixtures::kProviderPublicKey);
+
+    const auto outputs = root_outputs(*context, root, 8928);
+    CHECK_EQ(outputs.size(), 8928U);
+
+    std::vector<std::uint8_t> targets(outputs.begin(), outputs.end());
+    std::array<std::uint8_t, 32> nonce{};
+    nonce[0] = 1;
+    nonce[1] = 0x21;  // L = 1, wiring
+    nonce[2] = 0;
+
+    std::uint32_t expected_score = 0;
+    std::uint32_t expected_shift = 168;
+    std::uint32_t expected_parent_error = 0;
+    std::uint32_t expected_parent_shift = 168;
+
+    // Full scalar high-acceptance walk is expensive; the slow suite runs it.
+    if (std::getenv("GLYPH_SCORER_SLOW_TESTS") != nullptr) {
+        glyph::scorer::WalkRequest walk;
+        walk.backend = glyph::scorer::WalkBackend::Scalar;
+        walk.targets = targets;
+        walk.shift_limit = 168;
+        walk.max_mutations = 255;
+        walk.parent = root;
+        walk.parent_shift = 0;
+        walk.public_key = glyph::scorer::fixtures::kProviderPublicKey;
+        walk.nonce = nonce;
+        walk.anchor_tick_digest = glyph::scorer::fixtures::kProviderAnchorDigest;
+        const auto scalar = glyph::scorer::score_walk(*context, walk);
+        CHECK(scalar.status == glyph::scorer::ScoreStatus::Scored);
+        CHECK_EQ(scalar.score, expected_score);
+        CHECK_EQ(scalar.shift, expected_shift);
+        CHECK_EQ(scalar.parent_error, expected_parent_error);
+        CHECK_EQ(scalar.parent_shift, expected_parent_shift);
+    }
+
+    std::array<std::uint8_t, glyph::scorer::kAnnBytes> ann_bytes{};
+    glyph::scorer::encode_ann(root, ann_bytes);
+
+    auto compare_backend = [&](glyph::scorer::core_bridge::Backend backend) {
+        if (!glyph::scorer::core_bridge::backend_available(backend)) return;
+        const auto r = glyph::scorer::core_bridge::score_with_backend(
+            backend, context->pool().bytes(), context->control_index(),
+            context->output_index(), ann_bytes.data(), targets.data(),
+            static_cast<std::uint32_t>(targets.size()), 168, 0,
+            glyph::scorer::fixtures::kProviderPublicKey.data(), nonce.data(),
+            glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+            glyph::scorer::Deadline::none());
+        CHECK(r.ok);
+        CHECK_EQ(r.error, expected_score);
+        CHECK_EQ(r.shift, expected_shift);
+        CHECK_EQ(r.parent_error, expected_parent_error);
+        CHECK_EQ(r.parent_shift, expected_parent_shift);
+    };
+    compare_backend(glyph::scorer::core_bridge::Backend::Avx2);
+    compare_backend(glyph::scorer::core_bridge::Backend::Avx512);
+
+    // Parent-shift differential: start at frame 2 and stop at frame 2, with a
+    // non-zero explore budget. Exercises rolling emit indexing from a non-zero
+    // shift and the explore branch against the AVX-512 reference and the legacy
+    // frame-by-frame AVX2 oracle.
+    {
+        const std::uint32_t limit = 2;
+        const std::uint32_t parent_shift = 2;
+        std::vector<std::uint8_t> short_targets(
+            outputs.begin(),
+            outputs.begin() + static_cast<std::ptrdiff_t>(glyph::scorer::kWindowWidth + limit));
+        std::array<std::uint8_t, 32> explore_nonce{};
+        explore_nonce[0] = 1;
+        explore_nonce[1] = 0x23;  // L = 3, wiring
+        explore_nonce[2] = 5;     // explore the first five steps
+
+        auto check = [&](const glyph::scorer::core_bridge::Result& r) {
+            CHECK(r.ok);
+            CHECK_EQ(r.error, 0U);
+            CHECK_EQ(r.shift, parent_shift);
+            CHECK_EQ(r.parent_error, 0U);
+            CHECK_EQ(r.parent_shift, parent_shift);
+        };
+        auto run = [&](glyph::scorer::core_bridge::Backend backend) {
+            const auto r = glyph::scorer::core_bridge::score_with_backend(
+                backend, context->pool().bytes(), context->control_index(),
+                context->output_index(), ann_bytes.data(), short_targets.data(),
+                static_cast<std::uint32_t>(short_targets.size()), limit, parent_shift,
+                glyph::scorer::fixtures::kProviderPublicKey.data(),
+                explore_nonce.data(),
+                glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+                glyph::scorer::Deadline::none());
+            check(r);
+        };
+        if (glyph::scorer::core_bridge::backend_available(
+                glyph::scorer::core_bridge::Backend::Avx2)) {
+            run(glyph::scorer::core_bridge::Backend::Avx2);
+            check(glyph::scorer::core_bridge::score_legacy_avx2(
+                context->pool().bytes(), context->control_index(),
+                context->output_index(), ann_bytes.data(), short_targets.data(),
+                static_cast<std::uint32_t>(short_targets.size()), limit, parent_shift,
+                glyph::scorer::fixtures::kProviderPublicKey.data(),
+                explore_nonce.data(),
+                glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+                glyph::scorer::Deadline::none()));
+        }
+        if (glyph::scorer::core_bridge::backend_available(
+                glyph::scorer::core_bridge::Backend::Avx512)) {
+            run(glyph::scorer::core_bridge::Backend::Avx512);
+        }
+    }
+}
+
+// The rolling advance must equal core's rule: replay the network from tick 0,
+// grade frame after frame, and stop when a frame exceeds the advance gate or
+// reaches shift_limit. Small parameters make the sweep exhaustive, including
+// the ring wraparound with a nonzero window error -- high acceptance wraps only
+// zeros and the provider fixture stops at frame 0. The second advance on the
+// same engine catches stale ring state.
+void test_rolling_advance_matches_reference() {
+    using Engine = glyph::scorer::detail::Bpp9000Engine<TinyParams>;
+    using Ann = glyph::scorer::detail::BasicAnn<TinyParams>;
+    constexpr std::uint32_t kControl = 3;
+    constexpr std::uint32_t kOutput = 7;
+    constexpr std::uint64_t kWindow = TinyParams::windowWidth;
+    constexpr std::uint64_t kTargets = TinyParams::windowWidth + TinyParams::shiftCap;
+    const auto context = shared_context();
+
+    auto make_parent = [](std::uint32_t salt, bool jam_control) {
+        Ann parent;
+        for (std::size_t i = 0; i < parent.neighbor.size(); ++i) {
+            parent.neighbor[i] = static_cast<std::uint16_t>(
+                (i * 37 + 11 + salt) % TinyParams::populationThreshold);
+        }
+        for (std::size_t i = 0; i < parent.initial.size(); ++i) {
+            parent.initial[i] = static_cast<std::uint8_t>((i * 5 + 1 + salt) % 3);
+        }
+        for (std::size_t i = 0; i < parent.lut.size(); ++i) {
+            parent.lut[i] = static_cast<std::uint8_t>((i * 7 + 2 + salt) % 3);
+        }
+        if (jam_control) {
+            for (std::uint64_t e = 0; e < TinyParams::lutSize; ++e) {
+                parent.lut[static_cast<std::size_t>(kControl) * TinyParams::lutSize + e] = 2;
+            }
+        }
+        return parent;
+    };
+
+    // Emit stream from tick 0 under exactly score()'s tick budget.
+    auto emits_of = [&](Engine& engine, const Ann& parent) {
+        engine.expand(parent);
+        engine.begin_ticks_for_test();
+        std::vector<std::uint8_t> emits;
+        emits.reserve(static_cast<std::size_t>(kTargets));
+        std::uint64_t ticks = 0;
+        while (emits.size() < kTargets) {
+            if (ticks + 1 >= TinyParams::maxNumberOfTicks) break;
+            ++ticks;
+            engine.tick_for_test();
+            const auto& out = engine.output_for_test();
+            if (out[kControl] != 2) emits.push_back(out[kOutput]);
+        }
+        return emits;
+    };
+
+    // Frame-by-frame reference: score() per frame from tick 0.
+    auto reference = [&](const std::vector<std::uint8_t>& emits,
+                         const std::array<std::uint8_t, kTargets>& targets,
+                         std::uint32_t parent_shift, std::uint32_t limit,
+                         std::uint32_t& error, std::uint32_t& shift) {
+        for (std::uint64_t frame = parent_shift;; ++frame) {
+            const std::uint64_t need = frame + kWindow;
+            if (need > emits.size()) return false;  // tick-limit timeout
+            std::uint32_t sum = 0;
+            for (std::uint64_t i = frame; i < need; ++i) {
+                if (emits[i] != targets[i]) ++sum;
+            }
+            if (sum > TinyParams::advanceThreshold || frame >= limit) {
+                error = sum;
+                shift = static_cast<std::uint32_t>(frame);
+                return true;
+            }
+        }
+    };
+
+    auto make_targets = [&](const std::vector<std::uint8_t>& emits,
+                            std::uint32_t scenario, std::uint32_t salt) {
+        std::array<std::uint8_t, kTargets> targets{};
+        for (std::uint64_t i = 0; i < kTargets; ++i) {
+            const std::uint8_t emit = i < emits.size() ? emits[i] : std::uint8_t{0};
+            targets[i] = scenario == 0
+                             ? static_cast<std::uint8_t>((i * 5 + salt) % 3)
+                             : emit;
+        }
+        if (scenario == 2) {
+            // Flip indices 0..4 and kWindow. Frames 0 and 1 then carry 5
+            // errors and master, and kWindow's error enters while index 0's
+            // leaves, so the ring wraps around a nonzero sum.
+            for (std::uint64_t i = 0; i <= 4; ++i) {
+                targets[i] = static_cast<std::uint8_t>((targets[i] + 1) % 3);
+            }
+            targets[kWindow] = static_cast<std::uint8_t>((targets[kWindow] + 1) % 3);
+        }
+        return targets;
+    };
+
+    std::uint32_t accepted = 0;
+    std::uint32_t mid_slide = 0;
+    std::uint32_t wrap_cases = 0;
+    for (std::uint32_t salt = 0; salt < 4; ++salt) {
+        for (std::uint32_t scenario = 0; scenario < 3; ++scenario) {
+            for (std::uint32_t jam = 0; jam < 2; ++jam) {
+                const Ann parent = make_parent(salt, jam != 0);
+                Engine engine;
+                engine.configure(&context->pool(), kControl, kOutput);
+                engine.set_simd_enabled(false);
+                const auto emits = emits_of(engine, parent);
+                const auto targets = make_targets(emits, scenario, salt);
+
+                for (std::uint32_t parent_shift = 0;
+                     parent_shift <= TinyParams::shiftCap; ++parent_shift) {
+                    for (std::uint32_t limit = parent_shift;
+                         limit <= TinyParams::shiftCap; ++limit) {
+                        std::uint32_t ref_error = 0;
+                        std::uint32_t ref_shift = 0;
+                        const bool ref_valid =
+                            reference(emits, targets, parent_shift, limit, ref_error,
+                                      ref_shift);
+
+                        CHECK(engine.load_targets(
+                            targets.data(),
+                            static_cast<std::uint32_t>(kWindow + limit), limit));
+                        engine.expand(parent);
+                        engine.set_shift(parent_shift);
+                        const glyph::scorer::Rating first = engine.advance_shift();
+
+                        engine.set_shift(parent_shift);
+                        const glyph::scorer::Rating second = engine.advance_shift();
+
+                        CHECK_EQ(first.valid(), ref_valid);
+                        if (ref_valid) {
+                            ++accepted;
+                            if (ref_shift > parent_shift) ++mid_slide;
+                            CHECK_EQ(first.error, ref_error);
+                            CHECK_EQ(first.shift, ref_shift);
+                        }
+                        CHECK_EQ(second.valid(), first.valid());
+                        CHECK_EQ(second.error, first.error);
+                        CHECK_EQ(second.shift, first.shift);
+
+                        if (scenario == 2 && jam == 0 && parent_shift == 0 && limit == 2 &&
+                            emits.size() >= static_cast<std::size_t>(kWindow + limit)) {
+                            // Pins the wrap fixture itself: frame 0 and 1 have 5
+                            // errors, frame 2 has 4, and the limit stops the walk.
+                            CHECK(ref_valid);
+                            CHECK_EQ(ref_error, 4U);
+                            CHECK_EQ(ref_shift, 2U);
+                            CHECK_EQ(first.error, 4U);
+                            CHECK_EQ(first.shift, 2U);
+                            ++wrap_cases;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(accepted > 100);
+    CHECK(mid_slide > 0);
+    CHECK(wrap_cases > 0);
+}
+
+// Mid-slide error stop: the parent masters frames 0 and 1 with 3,504 errors
+// each and fails frame 2 with 3,505, so the rolling ring must subtract the
+// error leaving the window while carrying a nonzero sum. Frame 2's extra error
+// is target index 8,761, outside frames 0 and 1 but inside frame 2.
+void test_rolling_error_stop_differential() {
+    if (std::getenv("GLYPH_SCORER_SLOW_TESTS") == nullptr) {
+        std::fprintf(stderr,
+                     "skip mid-slide wrap differential (set GLYPH_SCORER_SLOW_TESTS=1)\n");
+        return;
+    }
+    const auto context = shared_context();
+    const auto root = glyph::scorer::derive_root_ann(
+        *context, glyph::scorer::fixtures::kProviderPublicKey);
+    const auto outputs = root_outputs(*context, root, 8928);
+    CHECK_EQ(outputs.size(), 8928U);
+
+    constexpr std::uint32_t kShiftLimit = 3;
+    const std::size_t target_count = glyph::scorer::kWindowWidth + kShiftLimit;
+    std::vector<std::uint8_t> targets(outputs.begin(),
+                                     outputs.begin() + static_cast<std::ptrdiff_t>(target_count));
+    for (std::uint32_t i = 2; i <= 3505; ++i) {
+        targets[i] = static_cast<std::uint8_t>((targets[i] + 1) % 3);
+    }
+    targets[8761] = static_cast<std::uint8_t>((targets[8761] + 1) % 3);
+
+    std::array<std::uint8_t, 32> nonce{};
+    nonce[0] = 1;
+    nonce[1] = 0x21;  // L = 1, wiring
+    nonce[2] = 0;
+
+    glyph::scorer::WalkRequest walk;
+    walk.backend = glyph::scorer::WalkBackend::Scalar;
+    walk.targets = targets;
+    walk.shift_limit = kShiftLimit;
+    walk.max_mutations = 255;
+    walk.parent = root;
+    walk.parent_shift = 0;
+    walk.public_key = glyph::scorer::fixtures::kProviderPublicKey;
+    walk.nonce = nonce;
+    walk.anchor_tick_digest = glyph::scorer::fixtures::kProviderAnchorDigest;
+    const auto scalar = glyph::scorer::score_walk(*context, walk);
+    CHECK(scalar.status == glyph::scorer::ScoreStatus::Scored);
+    CHECK_EQ(scalar.parent_error, 3505U);
+    CHECK_EQ(scalar.parent_shift, 2U);
+
+    std::array<std::uint8_t, glyph::scorer::kAnnBytes> ann_bytes{};
+    glyph::scorer::encode_ann(root, ann_bytes);
+
+    auto compare = [&](const glyph::scorer::core_bridge::Result& r) {
+        CHECK(r.ok);
+        CHECK_EQ(r.error, scalar.score);
+        CHECK_EQ(r.shift, scalar.shift);
+        CHECK_EQ(r.parent_error, scalar.parent_error);
+        CHECK_EQ(r.parent_shift, scalar.parent_shift);
+    };
+    auto run = [&](glyph::scorer::core_bridge::Backend backend) {
+        compare(glyph::scorer::core_bridge::score_with_backend(
+            backend, context->pool().bytes(), context->control_index(),
+            context->output_index(), ann_bytes.data(), targets.data(),
+            static_cast<std::uint32_t>(targets.size()), kShiftLimit, 0,
+            glyph::scorer::fixtures::kProviderPublicKey.data(), nonce.data(),
+            glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+            glyph::scorer::Deadline::none()));
+    };
+
+    if (glyph::scorer::core_bridge::backend_available(
+            glyph::scorer::core_bridge::Backend::Avx2)) {
+        run(glyph::scorer::core_bridge::Backend::Avx2);
+        compare(glyph::scorer::core_bridge::score_legacy_avx2(
+            context->pool().bytes(), context->control_index(), context->output_index(),
+            ann_bytes.data(), targets.data(),
+            static_cast<std::uint32_t>(targets.size()), kShiftLimit, 0,
+            glyph::scorer::fixtures::kProviderPublicKey.data(), nonce.data(),
+            glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+            glyph::scorer::Deadline::none()));
+    }
+    if (glyph::scorer::core_bridge::backend_available(
+            glyph::scorer::core_bridge::Backend::Avx512)) {
+        run(glyph::scorer::core_bridge::Backend::Avx512);
+    }
+}
+
+// A deadline that expires during an AVX2 walk aborts it cooperatively; the
+// AVX-512 path has no mid-walk hook and is refused by score_walk after the
+// call. Either way the walk must not return a score.
+void test_core_deadline() {
+    const auto context = shared_context();
+    const auto targets = provider_targets();
+    const auto root = glyph::scorer::derive_root_ann(
+        *context, glyph::scorer::fixtures::kProviderPublicKey);
+    std::array<std::uint8_t, 32> nonce{};
+    nonce[0] = 1;
+    nonce[1] = 0x21;
+
+    if (glyph::scorer::core_bridge::backend_available(
+            glyph::scorer::core_bridge::Backend::Avx2)) {
+        std::array<std::uint8_t, glyph::scorer::kAnnBytes> ann_bytes{};
+        glyph::scorer::encode_ann(root, ann_bytes);
+        const auto aborted = glyph::scorer::core_bridge::score_with_backend(
+            glyph::scorer::core_bridge::Backend::Avx2, context->pool().bytes(),
+            context->control_index(), context->output_index(), ann_bytes.data(),
+            targets.data(), static_cast<std::uint32_t>(targets.size()), 6, 0,
+            glyph::scorer::fixtures::kProviderPublicKey.data(), nonce.data(),
+            glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+            glyph::scorer::Deadline::after_ms(1));
+        CHECK(!aborted.ok);
+        CHECK(aborted.deadline_hit);
+    }
+
+    glyph::scorer::WalkRequest walk;
+    walk.targets = targets;
+    walk.shift_limit = 6;
+    walk.max_mutations = 255;
+    walk.parent = root;
+    walk.public_key = glyph::scorer::fixtures::kProviderPublicKey;
+    walk.nonce = nonce;
+    walk.anchor_tick_digest = glyph::scorer::fixtures::kProviderAnchorDigest;
+    walk.deadline = glyph::scorer::Deadline::after_ms(1);
+    const auto refused = glyph::scorer::score_walk(*context, walk);
+    CHECK(refused.status == glyph::scorer::ScoreStatus::DeadlineExceeded);
 }
 
 void test_production_walk() {
@@ -496,6 +920,42 @@ void test_production_walk() {
     CHECK_EQ(glyph_scorer_improves_parent(result.score, result.shift,
                                           result.parent_error, result.parent_shift),
              1);
+
+    if (std::getenv("GLYPH_SCORER_SLOW_TESTS") != nullptr &&
+        glyph::scorer::core_bridge::backend_available(
+            glyph::scorer::core_bridge::Backend::Avx2)) {
+        std::array<std::uint8_t, glyph::scorer::kAnnBytes> ann_bytes{};
+        glyph::scorer::encode_ann(root, ann_bytes);
+        const auto rolling = glyph::scorer::core_bridge::score_with_backend(
+            glyph::scorer::core_bridge::Backend::Avx2, context->pool().bytes(),
+            context->control_index(), context->output_index(), ann_bytes.data(),
+            targets.data(), static_cast<std::uint32_t>(targets.size()),
+            task.shift_limit, 0,
+            glyph::scorer::fixtures::kProviderPublicKey.data(), request.nonce.data(),
+            glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+            glyph::scorer::Deadline::none());
+        CHECK(rolling.ok);
+        CHECK_EQ(rolling.error, result.score);
+        CHECK_EQ(rolling.shift, result.shift);
+        CHECK_EQ(rolling.parent_error, result.parent_error);
+        CHECK_EQ(rolling.parent_shift, result.parent_shift);
+
+        if (std::getenv("GLYPH_SCORER_SLOW_TESTS") != nullptr) {
+            const auto legacy = glyph::scorer::core_bridge::score_legacy_avx2(
+                context->pool().bytes(), context->control_index(),
+                context->output_index(), ann_bytes.data(), targets.data(),
+                static_cast<std::uint32_t>(targets.size()), task.shift_limit, 0,
+                glyph::scorer::fixtures::kProviderPublicKey.data(),
+                request.nonce.data(),
+                glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+                glyph::scorer::Deadline::none());
+            CHECK(legacy.ok);
+            CHECK_EQ(legacy.error, result.score);
+            CHECK_EQ(legacy.shift, result.shift);
+            CHECK_EQ(legacy.parent_error, result.parent_error);
+            CHECK_EQ(legacy.parent_shift, result.parent_shift);
+        }
+    }
 }
 
 void test_production_scalar_equivalence() {
@@ -814,6 +1274,14 @@ void test_c_abi_basics() {
     CHECK(glyph_scorer_cpu_backend() != nullptr);
     CHECK((glyph_scorer_cpu_feature_mask() & 1U) != 0);  // scalar always present
     CHECK(glyph::scorer::available_backend_mask() != 0);
+    // The feature mask reports hardware/compiled capability, not the diagnostic
+    // GLYPH_SCORER_FORCE_BACKEND selection; CI runs this under every forced path.
+    CHECK_EQ((glyph_scorer_cpu_feature_mask() & 2U) != 0,
+             glyph::scorer::core_bridge::backend_available(
+                 glyph::scorer::core_bridge::Backend::Avx2));
+    CHECK_EQ((glyph_scorer_cpu_feature_mask() & 4U) != 0,
+             glyph::scorer::core_bridge::backend_available(
+                 glyph::scorer::core_bridge::Backend::Avx512));
     CHECK(std::strcmp(glyph_scorer_strerror(GLYPH_SCORER_OK), "ok") == 0);
 
     std::array<std::uint8_t, 32> nonce{};
@@ -913,7 +1381,11 @@ int main() {
     test_tiny_walk();
     test_jammed_control_timeout();
     test_core_jammed_control_sentinel();
+    test_core_deadline();
+    test_rolling_advance_matches_reference();
+    test_rolling_error_stop_differential();
     test_production_walk();
+    test_high_acceptance_worst_shift();
     test_production_scalar_equivalence();
     test_http_contract();
     test_c_abi_basics();

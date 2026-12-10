@@ -1,8 +1,9 @@
 # Scorer interface
 
 The scorer is a stateless, CPU-bound re-scoring service. The pool calls it over HTTP on
-port 4100; the TUI miner and the pool load the same engine as a shared library through the
-C ABI in [FFI.md](FFI.md). Both paths use the request and result semantics defined here.
+port 4100; the TUI miner loads the same engine as a shared library through the C ABI in
+[FFI.md](FFI.md). Both paths use the request and result semantics defined here. The pool path is
+HTTP only; it never loads the native library.
 The scorer never talks to the provider, never holds funds, and never submits a solution.
 
 ## Version and media type

@@ -16,6 +16,7 @@ jobs:
   verify:
     name: Verify scorer tag
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -53,6 +54,11 @@ jobs:
     name: Build ${{ matrix.platform }}
     needs: verify
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -60,13 +66,19 @@ jobs:
           - runner: ubuntu-22.04
             platform: linux-x64
             library: libglyph_scorer-linux-x64.so
+            # Ubuntu 22.04's default g++ is 11; the vendored K12 header needs
+            # GCC 12+ (_andn_u64). g++-12 keeps the older glibc 2.35 baseline.
+            cxx: g++-12
+            packages: g++-12
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
             library: libglyph_scorer-linux-arm64.so
-          - runner: macos-13
+          # Runner images (2026): macOS 13/14 are retired. Intel x64 uses the
+          # macos-15-intel image; the arm64 image is macos-15.
+          - runner: macos-15-intel
             platform: darwin-x64
             library: libglyph_scorer-darwin-x64.dylib
-          - runner: macos-14
+          - runner: macos-15
             platform: darwin-arm64
             library: libglyph_scorer-darwin-arm64.dylib
     steps:
@@ -75,11 +87,15 @@ jobs:
 
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
+        env:
+          PACKAGES: ${{ matrix.packages }}
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ninja-build
-          # Ubuntu 22.04 ships CMake 3.22; the project requires >= 3.25.
-          if ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
+          read -ra packages <<< "$PACKAGES"
+          sudo apt-get install --yes ninja-build binutils file "${packages[@]}"
+          # The project requires CMake >= 3.25; current images already ship it,
+          # but a pinned older image must not silently fall through.
+          if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
             python3 -m pip install --user "cmake>=3.25"
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
@@ -89,7 +105,23 @@ jobs:
         run: brew install cmake ninja
 
       - name: Configure release
-        run: cmake --preset release -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CXX_COMPILER: ${{ matrix.cxx }}
+        run: |
+          set -euo pipefail
+          args=(-DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}")
+          if [ -n "${CXX_COMPILER:-}" ]; then
+            args+=("-DCMAKE_CXX_COMPILER=${CXX_COMPILER}")
+          fi
+          case "$PLATFORM" in
+            darwin-*)
+              # Bun and the miner support macOS 13+; pin the dylibs so the
+              # artifact does not inherit the newer runner image baseline.
+              args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
+              ;;
+          esac
+          cmake --preset release "${args[@]}"
 
       - name: Build release
         run: cmake --build --preset release --parallel
@@ -99,19 +131,56 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: sh scripts/package_release.sh "$PLATFORM" build/release dist
 
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: dist
+          format: spdx-json
+          output-file: dist/glyph-scorer-${{ matrix.platform }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Verify CLI build identifier
         env:
           PLATFORM: ${{ matrix.platform }}
           SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          output="dist/glyph-scorer-${PLATFORM} --version"
-          version="$($output)"
-          echo "$version"
-          case "$version" in
-            glyph-scorer\ *+g"${SHA:0:12}") ;;
-            *) echo "::error::unexpected build identifier: $version"; exit 1 ;;
-          esac
+          VERSION="${TAG#scorer-v}"
+          BASE_VERSION="${VERSION%%-*}"
+          binary="dist/glyph-scorer-${PLATFORM}"
+          actual="$("$binary" --version)"
+          expected="glyph-scorer ${BASE_VERSION}+g${SHA:0:12}"
+          echo "$actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::expected build identifier '$expected', got '$actual'"
+            exit 1
+          fi
+
+      - name: Verify install-tree SONAME symlinks (Linux)
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#scorer-v}"
+          BASE_VERSION="${VERSION%%-*}"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
+          prefix="$RUNNER_TEMP/scorer-install"
+          rm -rf "$prefix"
+          cmake --install build/release --prefix "$prefix"
+          real="$(find "$prefix" -name "libglyph_scorer.so.${BASE_VERSION}" -type f -print -quit)"
+          test -n "$real" || { echo "::error::install tree has no versioned library"; exit 1; }
+          libdir="$(dirname "$real")"
+          test -f "$libdir/libglyph_scorer.so.${BASE_VERSION}"
+          test -L "$libdir/libglyph_scorer.so.${ABI}"
+          test -L "$libdir/libglyph_scorer.so"
+          test "$(readlink -f "$libdir/libglyph_scorer.so.${ABI}")" = "$(readlink -f "$real")"
+          test "$(readlink -f "$libdir/libglyph_scorer.so")" = "$(readlink -f "$real")"
+          test -x "$prefix/bin/glyph-scorer"
+          "$prefix/bin/glyph-scorer" --version
 
       - name: Set up Bun for the library smoke test
         uses: oven-sh/setup-bun@v2
@@ -122,7 +191,21 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           LIBRARY: ${{ matrix.library }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          VERSION="${TAG#scorer-v}"
+          BASE_VERSION="${VERSION%%-*}"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          CPU_CAPABILITY="$(sed -n 's/^#define GLYPH_SCORER_BACKEND_CPU \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          [ -n "$ABI" ] && [ -n "$CPU_CAPABILITY" ] || {
+            echo "::error::cannot read ABI/capability constants from glyph_scorer.h"
+            exit 1
+          }
+          export EXPECTED_ABI="$ABI"
+          export EXPECTED_CPU_CAPABILITY="$CPU_CAPABILITY"
+          export EXPECTED_VERSION="glyph-scorer ${BASE_VERSION}+g${SHA:0:12}"
           cat > dist/smoke.mjs <<'EOF'
           import { dlopen } from "bun:ffi";
           const path = process.env.GLYPH_SCORER_LIB;
@@ -137,14 +220,18 @@ jobs:
           const version = lib.symbols.glyph_scorer_version();
           const capabilities = lib.symbols.glyph_scorer_capabilities();
           lib.close();
-          if (abi !== 2) throw new Error(`expected ABI 2, got ${abi}`);
-          if (typeof version !== "string" || !version.startsWith("glyph-scorer ")) {
-            throw new Error(`unreadable version: ${version}`);
+          const expectedAbi = Number(process.env.EXPECTED_ABI);
+          const expectedCapabilities = Number(process.env.EXPECTED_CPU_CAPABILITY);
+          if (abi !== expectedAbi) throw new Error(`expected ABI ${expectedAbi}, got ${abi}`);
+          if (version !== process.env.EXPECTED_VERSION) {
+            throw new Error(`expected version '${process.env.EXPECTED_VERSION}', got '${version}'`);
           }
           if (!["avx512", "avx2", "scalar"].includes(backend)) {
             throw new Error(`unknown CPU backend: ${backend}`);
           }
-          if (capabilities !== 1) throw new Error(`CPU-only build must report capabilities=1, got ${capabilities}`);
+          if (capabilities !== expectedCapabilities) {
+            throw new Error(`CPU-only build must report capabilities=${expectedCapabilities}, got ${capabilities}`);
+          }
           const expected = process.env.PLATFORM;
           if ((expected === "linux-arm64" || expected === "darwin-arm64") && backend !== "scalar") {
             throw new Error(`${expected} is scalar-only, reported ${backend}`);
@@ -153,6 +240,14 @@ jobs:
           EOF
           GLYPH_SCORER_LIB="dist/${LIBRARY}" bun dist/smoke.mjs
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/libglyph_scorer-${{ matrix.platform }}.*
+            dist/glyph-scorer-${{ matrix.platform }}
+            dist/glyph-scorer-${{ matrix.platform }}.spdx.json
+
       - name: Upload scorer artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -160,12 +255,14 @@ jobs:
           path: |
             dist/libglyph_scorer-${{ matrix.platform }}.*
             dist/glyph-scorer-${{ matrix.platform }}
+            dist/glyph-scorer-${{ matrix.platform }}.spdx.json
           if-no-files-found: error
 
   release:
     name: Publish scorer release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -184,6 +281,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#scorer-v}"
+          SHORT_SHA="${COMMIT:0:12}"
           ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
           [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
 
@@ -194,6 +292,7 @@ jobs:
             esac
             test -s "dist/libglyph_scorer-${platform}.${ext}"
             test -x "dist/glyph-scorer-${platform}"
+            test -s "dist/glyph-scorer-${platform}.spdx.json"
           done
 
           cp LICENSE dist/LICENSE
@@ -214,7 +313,7 @@ jobs:
 
           jq -n \
             --arg version "$VERSION" \
-            --arg gitSha "$COMMIT" \
+            --arg gitSha "$SHORT_SHA" \
             --arg abi "$ABI" \
             --arg publishedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg base "$BASE" \
@@ -265,6 +364,7 @@ jobs:
                   libraryUrl: ($base + "/libglyph_scorer-linux-x64.so"),
                   librarySha256: $lxLibSha,
                   librarySize: ($lxLibSize | tonumber),
+                  librarySoname: ("libglyph_scorer.so." + $abi),
                   cli: "glyph-scorer-linux-x64",
                   cliUrl: ($base + "/glyph-scorer-linux-x64"),
                   cliSha256: $lxCliSha,
@@ -277,6 +377,7 @@ jobs:
                   libraryUrl: ($base + "/libglyph_scorer-linux-arm64.so"),
                   librarySha256: $laLibSha,
                   librarySize: ($laLibSize | tonumber),
+                  librarySoname: ("libglyph_scorer.so." + $abi),
                   cli: "glyph-scorer-linux-arm64",
                   cliUrl: ($base + "/glyph-scorer-linux-arm64"),
                   cliSha256: $laCliSha,
@@ -289,6 +390,7 @@ jobs:
                   libraryUrl: ($base + "/libglyph_scorer-darwin-x64.dylib"),
                   librarySha256: $dxLibSha,
                   librarySize: ($dxLibSize | tonumber),
+                  librarySoname: "@rpath/libglyph_scorer.dylib",
                   cli: "glyph-scorer-darwin-x64",
                   cliUrl: ($base + "/glyph-scorer-darwin-x64"),
                   cliSha256: $dxCliSha,
@@ -301,6 +403,7 @@ jobs:
                   libraryUrl: ($base + "/libglyph_scorer-darwin-arm64.dylib"),
                   librarySha256: $daLibSha,
                   librarySize: ($daLibSize | tonumber),
+                  librarySoname: "@rpath/libglyph_scorer.dylib",
                   cli: "glyph-scorer-darwin-arm64",
                   cliUrl: ($base + "/glyph-scorer-darwin-arm64"),
                   cliSha256: $daCliSha,
@@ -314,6 +417,53 @@ jobs:
           jq empty manifest.json
           test -s SHA256SUMS
 
+      - name: Verify checksums, manifest and assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#scorer-v}"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
+
+          cd dist
+          test "$(wc -l < SHA256SUMS | tr -d ' ')" -eq 8
+          sha256sum --check SHA256SUMS
+
+          jq -e --arg version "$VERSION" --argjson abi "$ABI" '
+            .schema == 1
+            and .product == "glyph-scorer"
+            and .version == $version
+            and .abiVersion == $abi
+            and (.gitSha | test("^[0-9a-f]{12}$"))
+            and (.platforms | keys == ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"])
+            and ([.platforms[] | .librarySha256, .cliSha256] | all(test("^[0-9a-f]{64}$")))
+          ' manifest.json
+
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            for kind in library cli; do
+              name="$(jq -r --arg p "$platform" --arg k "$kind" '.platforms[$p][$k]' manifest.json)"
+              digest="$(jq -r --arg p "$platform" --arg k "$kind" '.platforms[$p][($k + "Sha256")]' manifest.json)"
+              size="$(jq -r --arg p "$platform" --arg k "$kind" '.platforms[$p][($k + "Size")]' manifest.json)"
+              test -f "$name"
+              test "$(sha256sum "$name" | cut -d ' ' -f1)" = "$digest"
+              test "$(wc -c < "$name" | tr -d ' ')" = "$size"
+            done
+          done
+
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            jq -e '.spdxVersion and (.name | length > 0)' "glyph-scorer-${platform}.spdx.json" >/dev/null
+          done
+
+          # Linux assets claim a SONAME; verify the manifest matches the ELF.
+          for platform in linux-x64 linux-arm64; do
+            name="$(jq -r --arg p "$platform" '.platforms[$p].library' manifest.json)"
+            claimed="$(jq -r --arg p "$platform" '.platforms[$p].librarySoname' manifest.json)"
+            actual="$(readelf -d "$name" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')"
+            test "$actual" = "$claimed"
+            test "$claimed" = "libglyph_scorer.so.${ABI}"
+          done
+
       - name: Publish versioned release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -321,6 +471,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#scorer-v}"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
           ARGS=(--title "Glyph Pool scorer $VERSION" --verify-tag)
           if [[ "$VERSION" == *-* ]]; then
             ARGS+=(--prerelease)
@@ -328,15 +480,19 @@ jobs:
             ARGS+=(--latest)
           fi
           gh release create "$TAG" "${ARGS[@]}" \
-            --notes "Scorer $VERSION, ABI 2. CPU-only. The x86 libraries contain AVX-512/AVX2/scalar paths with runtime dispatch; arm64 assets are scalar-only. See manifest.json for per-platform checksums, and THIRD_PARTY.md plus QUBIC-CORE-LICENSE.md for the vendored qubic/core license terms (source-available Anti-Military, not Apache-2.0)." \
+            --notes "Scorer $VERSION, ABI $ABI. CPU-only. The x86 libraries contain AVX-512/AVX2/scalar paths with runtime dispatch; arm64 assets are scalar-only. Linux libraries carry SONAME libglyph_scorer.so.$ABI; macOS dylibs carry install name @rpath/libglyph_scorer.dylib. See manifest.json for per-platform checksums, and THIRD_PARTY.md plus QUBIC-CORE-LICENSE.md for the vendored qubic/core license terms (source-available Anti-Military, not Apache-2.0)." \
             dist/libglyph_scorer-linux-x64.so \
             dist/glyph-scorer-linux-x64 \
+            dist/glyph-scorer-linux-x64.spdx.json \
             dist/libglyph_scorer-linux-arm64.so \
             dist/glyph-scorer-linux-arm64 \
+            dist/glyph-scorer-linux-arm64.spdx.json \
             dist/libglyph_scorer-darwin-x64.dylib \
             dist/glyph-scorer-darwin-x64 \
+            dist/glyph-scorer-darwin-x64.spdx.json \
             dist/libglyph_scorer-darwin-arm64.dylib \
             dist/glyph-scorer-darwin-arm64 \
+            dist/glyph-scorer-darwin-arm64.spdx.json \
             dist/SHA256SUMS \
             dist/manifest.json \
             dist/LICENSE \
