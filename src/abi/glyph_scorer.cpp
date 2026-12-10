@@ -18,6 +18,20 @@
 #include "glyph/scorer/task.hpp"
 #include "glyph/scorer/version.hpp"
 
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+namespace glyph::scorer::cuda {
+bool available();
+bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
+                 std::size_t targets_len, std::uint32_t shift_limit,
+                 std::uint32_t parent_shift, const std::uint8_t* public_key,
+                 const std::uint8_t* nonces, std::size_t nonce_count,
+                 const std::uint8_t* anchor_tick_digest,
+                 const glyph::scorer::RandomPool& pool, std::uint32_t control,
+                 std::uint32_t output, std::uint32_t* errors,
+                 std::uint32_t* shifts);
+}  // namespace glyph::scorer::cuda
+#endif
+
 namespace {
 
 std::mutex g_context_mutex;
@@ -229,9 +243,11 @@ uint32_t glyph_scorer_cpu_feature_mask(void) {
 }
 
 uint32_t glyph_scorer_capabilities(void) {
-    // A GPU implementation is a separate linked backend. Do not set GPU here
-    // until it is real and verified bit-exact against the CPU paths.
-    return GLYPH_SCORER_BACKEND_CPU;
+    uint32_t mask = GLYPH_SCORER_BACKEND_CPU;
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+    if (glyph::scorer::cuda::available()) mask |= GLYPH_SCORER_BACKEND_GPU;
+#endif
+    return mask;
 }
 
 int32_t glyph_scorer_select_backend(uint32_t requested, uint32_t* out_selected,
@@ -272,9 +288,34 @@ int32_t glyph_score_backend(uint32_t backend, const uint8_t* targets,
     }
     zero_outputs(out_score, out_shift, out_ranking_key);
     if (backend == GLYPH_SCORER_BACKEND_GPU) {
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+        const auto context = active_context();
+        if (!context) {
+            write_error(error, error_len, "no active scoring context");
+            return GLYPH_SCORER_ERR_NO_CONTEXT;
+        }
+        std::uint32_t gpu_error = 0;
+        std::uint32_t gpu_shift = 0;
+        if (glyph::scorer::cuda::score_batch(
+                parent_ann, targets, targets_len, shift_limit, parent_shift,
+                public_key, nonce, 1, anchor_digest, context->pool(),
+                context->control_index(), context->output_index(), &gpu_error,
+                &gpu_shift)) {
+            *out_score = gpu_error;
+            *out_shift = gpu_shift;
+            if (out_ranking_key) {
+                *out_ranking_key = ((0xFFFFU - (gpu_shift & 0xFFFFU)) << 16) |
+                                   (gpu_error & 0xFFFFU);
+            }
+            return GLYPH_SCORER_OK;
+        }
+        write_error(error, error_len, "CUDA scoring failed");
+        return GLYPH_SCORER_ERR_INTERNAL;
+#else
         write_error(error, error_len,
                     "GPU backend is not available in this build");
         return GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE;
+#endif
     }
     write_error(error, error_len, "unknown backend");
     return GLYPH_SCORER_ERR_ARGUMENT;
@@ -590,3 +631,74 @@ int32_t glyph_scorer_validate_nonce(const uint8_t* nonce, size_t nonce_len,
 }
 
 }  // extern "C"
+
+extern "C" int32_t glyph_scorer_score_batch_active(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint8_t* public_key, const uint8_t* nonces, size_t nonce_count,
+    const uint8_t* anchor_digest, uint32_t* out_errors, uint32_t* out_shifts,
+    char* error, size_t error_len) {
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    ContextHandle handle{context};
+    return glyph_scorer_score_batch(reinterpret_cast<const glyph_scorer_context*>(&handle),
+                                    targets, targets_len, shift_limit, parent_ann,
+                                    parent_ann_len, parent_shift, public_key, nonces,
+                                    nonce_count, anchor_digest, out_errors, out_shifts,
+                                    error, error_len);
+}
+
+extern "C" int32_t glyph_scorer_score_batch(
+    const glyph_scorer_context* context, const uint8_t* targets, size_t targets_len,
+    uint32_t shift_limit, const uint8_t* parent_ann, size_t parent_ann_len,
+    uint32_t parent_shift, const uint8_t* public_key, const uint8_t* nonces,
+    size_t nonce_count, const uint8_t* anchor_digest, uint32_t* out_errors,
+    uint32_t* out_shifts, char* error, size_t error_len) {
+    if (context == nullptr) {
+        write_error(error, error_len, "context is null");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (targets == nullptr || parent_ann == nullptr || public_key == nullptr ||
+        nonces == nullptr || out_errors == nullptr || out_shifts == nullptr ||
+        nonce_count == 0) {
+        write_error(error, error_len, "batch arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES || shift_limit > GLYPH_SCORER_SHIFT_CAP ||
+        parent_shift > shift_limit || targets_len != GLYPH_SCORER_WINDOW_WIDTH + shift_limit) {
+        write_error(error, error_len, "batch task dimensions are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (glyph_scorer_validate_ann(parent_ann, parent_ann_len, error, error_len) != GLYPH_SCORER_OK) {
+        return GLYPH_SCORER_ERR_ANN;
+    }
+    for (size_t i = 0; i < nonce_count; ++i) {
+        const uint8_t* nonce = nonces + i * 32;
+        const uint32_t changes = nonce[1] & 0x0Fu;
+        const uint32_t mode = (nonce[1] >> 4) & 0x03u;
+        if (nonce[0] != 1 || changes < 1 || changes > 10 || mode != 2 ||
+            (nonce[1] & 0xC0u) != 0) {
+            write_error(error, error_len, "batch contains a non-canonical ant nonce");
+            return GLYPH_SCORER_ERR_NONCE;
+        }
+    }
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+    const auto* handle = reinterpret_cast<const ContextHandle*>(context);
+    if (glyph::scorer::cuda::score_batch(
+            parent_ann, targets, targets_len, shift_limit, parent_shift, public_key,
+            nonces, nonce_count, anchor_digest, handle->context->pool(),
+            handle->context->control_index(), handle->context->output_index(),
+            out_errors, out_shifts)) {
+        return GLYPH_SCORER_OK;
+    }
+    write_error(error, error_len, "CUDA batch scoring failed");
+    return GLYPH_SCORER_ERR_INTERNAL;
+#else
+    (void)anchor_digest;
+    write_error(error, error_len, "GPU backend is not available in this build");
+    return GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE;
+#endif
+}

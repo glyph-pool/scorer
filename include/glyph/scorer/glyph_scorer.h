@@ -231,6 +231,23 @@ GLYPH_SCORER_API int32_t glyph_score_context(
     uint32_t parent_shift, const uint8_t* public_key, const uint8_t* nonce,
     const uint8_t* anchor_digest, uint32_t threshold, uint32_t* out_score,
     uint32_t* out_shift, uint32_t* out_ranking_key, char* error, size_t error_len);
+/* Batch ant-walk scoring for the GPU backend. Each nonce is independent and
+ * produces its own (error, shift). The parent ANN, targets and public key are
+ * shared. Returns GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE when this build has no
+ * CUDA device. */
+GLYPH_SCORER_API int32_t glyph_scorer_score_batch(
+    const glyph_scorer_context* context, const uint8_t* targets, size_t targets_len,
+    uint32_t shift_limit, const uint8_t* parent_ann, size_t parent_ann_len,
+    uint32_t parent_shift, const uint8_t* public_key, const uint8_t* nonces,
+    size_t nonce_count, const uint8_t* anchor_digest, uint32_t* out_errors,
+    uint32_t* out_shifts, char* error, size_t error_len);
+/* Active-context batch entry point, for callers using glyph_scorer_init(). */
+GLYPH_SCORER_API int32_t glyph_scorer_score_batch_active(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint8_t* public_key, const uint8_t* nonces, size_t nonce_count,
+    const uint8_t* anchor_digest, uint32_t* out_errors, uint32_t* out_shifts,
+    char* error, size_t error_len);
 
 /* Derives the canonical root ANN for a public key under a context's seed. */
 GLYPH_SCORER_API int32_t glyph_scorer_derive_root(

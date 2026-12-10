@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     glyph-scorer
-    VERSION 0.1.1
+    VERSION 0.1.2
     DESCRIPTION "Glyph Pool bpp9000 re-scoring engine"
     HOMEPAGE_URL "https://pool.glyphq.org"
     LANGUAGES CXX
@@ -18,6 +18,7 @@ option(GLYPH_SCORER_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(GLYPH_SCORER_ENABLE_SANITIZERS "Build with ASan/UBSan or TSan" OFF)
 option(GLYPH_SCORER_BUILD_TESTS "Build the scorer test suite" ON)
 option(GLYPH_SCORER_BUILD_BENCH "Build the scorer benchmarks" OFF)
+option(GLYPH_SCORER_ENABLE_CUDA "Build the CUDA bpp9000 backend" OFF)
 option(
     GLYPH_SCORER_REPRODUCIBLE
     "Rewrite embedded source/build paths so artifacts do not depend on the build directory"
@@ -85,6 +86,25 @@ message(STATUS "glyph-scorer C ABI: ${GLYPH_SCORER_ABI_VERSION}")
 
 find_package(Threads REQUIRED)
 
+if(GLYPH_SCORER_ENABLE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    add_library(glyph-scorer-cuda STATIC src/core/core_cuda.cu src/core/core_cuda_host.cpp)
+    target_include_directories(glyph-scorer-cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(glyph-scorer-cuda PUBLIC CUDA::cudart_static Threads::Threads)
+    target_compile_definitions(glyph-scorer-cuda PRIVATE
+        GLYPH_SCORER_ENABLE_CUDA=1
+        GLYPH_SCORER_VERSION_STRING="${GLYPH_SCORER_VERSION_STRING}")
+    target_compile_options(glyph-scorer-cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fPIC>)
+    set_source_files_properties(src/core/core_cuda_host.cpp PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    set_target_properties(glyph-scorer-cuda PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+endif()
+
 add_library(glyph-scorer-options INTERFACE)
 add_library(glyph::scorer-options ALIAS glyph-scorer-options)
 target_compile_features(glyph-scorer-options INTERFACE cxx_std_20)
@@ -137,6 +157,7 @@ list(
     REMOVE_ITEM GLYPH_SCORER_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx2.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_avx512.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/core_cuda_host.cpp"
 )
 
 set(GLYPH_SCORER_X86 FALSE)
@@ -165,7 +186,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x86_64h)$")
 endif()
 
 add_library(glyph-scorer-core STATIC ${GLYPH_SCORER_CORE_SOURCES})
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11)
+if(GLYPH_SCORER_ENABLE_CUDA)
+    target_link_libraries(glyph-scorer-core PUBLIC glyph-scorer-cuda)
+    target_compile_definitions(glyph-scorer-core PUBLIC GLYPH_SCORER_ENABLE_CUDA=1)
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
     # GCC 10's immintrin does not expose the double-underscore BMI spelling used
     # by qubic/core; the builtin is the same instruction.
     target_compile_definitions(glyph-scorer-core PRIVATE _andn_u64=__andn_u64)
