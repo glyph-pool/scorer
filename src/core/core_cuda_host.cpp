@@ -58,7 +58,7 @@ bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
     const std::size_t per_device = (nonce_count + static_cast<std::size_t>(devices) - 1) /
                                    static_cast<std::size_t>(devices);
     std::vector<std::thread> workers;
-    std::vector<std::uint8_t> results(static_cast<std::size_t>(devices), 0);
+    std::vector<std::uint8_t> results(static_cast<std::size_t>(devices), 1);
     for (int device = 0; device < devices; ++device) {
         const std::size_t begin = static_cast<std::size_t>(device) * per_device;
         if (begin >= nonce_count) break;

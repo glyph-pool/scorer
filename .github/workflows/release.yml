@@ -86,6 +86,7 @@ jobs:
       - name: Verify glibc baseline
         env:
           MAX_GLIBC: "2.31"
+          MAX_GLIBCXX: "3.4.22"
         run: sh scripts/check_glibc_baseline.sh dist/libglyph_scorer-linux-x64.so
 
       - name: Generate SBOM
