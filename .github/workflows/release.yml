@@ -80,6 +80,7 @@ jobs:
             cmake --build --preset release --parallel 4
             sh scripts/package_release.sh linux-x64 build/release dist
           "
+          sudo chown -R "$(id -u):$(id -g)" dist
 
       - name: Verify glibc baseline
         env:
