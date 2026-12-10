@@ -36,14 +36,22 @@ bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
     std::vector<std::uint64_t> host_seeds(nonce_count * kSeedsPerNonce, 0);
     for (std::size_t i = 0; i < nonce_count; ++i) {
         const std::uint8_t* nonce = nonces + i * 32;
+        // Match the CPU/reference derivation exactly: the first three nonce
+        // bytes are the algorithm/mode/K header and are excluded from the
+        // mutation-seed hash. The anchor is appended only when present.
         std::uint8_t combined[96] = {};
         std::memcpy(combined, public_key, 32);
         std::memcpy(combined + 32, nonce, 32);
+        combined[32] = 0;
+        combined[33] = 0;
+        combined[34] = 0;
+        std::size_t combined_size = 64;
         if (anchor_tick_digest != nullptr) {
             std::memcpy(combined + 64, anchor_tick_digest, 32);
+            combined_size = 96;
         }
         std::uint8_t hash[32];
-        kangaroo_twelve_32(combined, 96, hash);
+        kangaroo_twelve_32(combined, combined_size, hash);
         random2(hash, pool,
                 reinterpret_cast<std::uint8_t*>(&host_seeds[i * kSeedsPerNonce]),
                 kSeedsPerNonce * sizeof(std::uint64_t));
