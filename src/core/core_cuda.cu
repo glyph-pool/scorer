@@ -253,8 +253,9 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
             std::uint32_t parent_shift, const std::uint64_t* seeds,
             const std::uint8_t* nonces, std::size_t nonce_count,
             std::uint32_t control, std::uint32_t output, std::uint32_t* errors,
-            std::uint32_t* shifts) {
+            std::uint32_t* shifts, int device) {
     if (nonce_count == 0) return true;
+    if (cudaSetDevice(device) != cudaSuccess) return false;
     const size_t ann_bytes = static_cast<size_t>(N_LINKS) * 2 + N_POP + N_POP * kLutSize;
     const size_t seed_bytes = nonce_count * N_MUTATIONS * N_MAX_CHANGES * sizeof(std::uint64_t);
     const size_t nonce_bytes = nonce_count * 32;
@@ -277,7 +278,7 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
              cudaMemcpy(d_nonces, nonces, nonce_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (ok) {
-        score_kernel<<<static_cast<unsigned>(nonce_count), 128>>>(
+        score_kernel<<<static_cast<unsigned>(nonce_count), 256>>>(
             d_parent, d_targets, d_seeds, d_nonces, static_cast<uint32_t>(nonce_count),
             control, output, shift_limit, parent_shift, d_errors, d_shifts);
         ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;

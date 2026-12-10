@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     glyph-scorer
-    VERSION 0.1.3
+    VERSION 0.1.4
     DESCRIPTION "Glyph Pool bpp9000 re-scoring engine"
     HOMEPAGE_URL "https://pool.glyphq.org"
     LANGUAGES CXX

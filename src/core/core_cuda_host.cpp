@@ -5,7 +5,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "glyph/scorer/keccak.hpp"
@@ -46,9 +48,33 @@ bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
                 reinterpret_cast<std::uint8_t*>(&host_seeds[i * kSeedsPerNonce]),
                 kSeedsPerNonce * sizeof(std::uint64_t));
     }
-    return launch(parent_ann, targets, targets_len, shift_limit, parent_shift,
-                  host_seeds.data(), nonces, nonce_count, control, output, errors,
-                  shifts);
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) return false;
+    if (devices == 1) {
+        return launch(parent_ann, targets, targets_len, shift_limit, parent_shift,
+                      host_seeds.data(), nonces, nonce_count, control, output, errors,
+                      shifts, 0);
+    }
+    const std::size_t per_device = (nonce_count + static_cast<std::size_t>(devices) - 1) /
+                                   static_cast<std::size_t>(devices);
+    std::vector<std::thread> workers;
+    std::vector<std::uint8_t> results(static_cast<std::size_t>(devices), 0);
+    for (int device = 0; device < devices; ++device) {
+        const std::size_t begin = static_cast<std::size_t>(device) * per_device;
+        if (begin >= nonce_count) break;
+        const std::size_t count = std::min(per_device, nonce_count - begin);
+        workers.emplace_back([&, device, begin, count] {
+            results[static_cast<std::size_t>(device)] = launch(
+                parent_ann, targets, targets_len, shift_limit, parent_shift,
+                host_seeds.data() + begin * kSeedsPerNonce, nonces + begin * 32, count,
+                control, output, errors + begin, shifts + begin, device);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    for (std::uint8_t result : results) {
+        if (!result) return false;
+    }
+    return true;
 }
 
 }  // namespace glyph::scorer::cuda

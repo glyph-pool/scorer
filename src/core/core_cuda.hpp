@@ -13,7 +13,7 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
             std::uint32_t parent_shift, const std::uint64_t* seeds,
             const std::uint8_t* nonces, std::size_t nonce_count,
             std::uint32_t control, std::uint32_t output, std::uint32_t* errors,
-            std::uint32_t* shifts);
+            std::uint32_t* shifts, int device);
 bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
                  std::size_t targets_len, std::uint32_t shift_limit,
                  std::uint32_t parent_shift, const std::uint8_t* public_key,
