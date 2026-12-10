@@ -79,6 +79,7 @@ jobs:
             cmake --preset release -DCMAKE_CXX_COMPILER=g++-10 -DGLYPH_SCORER_GIT_SHA=${SHA:0:12}
             cmake --build --preset release --parallel 4
             sh scripts/package_release.sh linux-x64 build/release dist
+            cmake --install build/release --prefix dist/install-tree
           "
           sudo chown -R "$(id -u):$(id -g)" dist
 
@@ -112,11 +113,6 @@ jobs:
             exit 1
           fi
 
-      - name: Install CMake for install-tree verification
-        run: |
-          python3 -m pip install --user "cmake>=3.25"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
       - name: Verify install-tree SONAME symlinks
         env:
           TAG: ${{ github.ref_name }}
@@ -126,9 +122,7 @@ jobs:
           BASE_VERSION="${VERSION%%-*}"
           ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
           [ -n "$ABI" ] || { echo "::error::cannot read GLYPH_SCORER_ABI_VERSION"; exit 1; }
-          prefix="$RUNNER_TEMP/scorer-install"
-          rm -rf "$prefix"
-          cmake --install build/release --prefix "$prefix"
+          prefix="$PWD/dist/install-tree"
           real="$(find "$prefix" -name "libglyph_scorer.so.${BASE_VERSION}" -type f -print -quit)"
           test -n "$real" || { echo "::error::install tree has no versioned library"; exit 1; }
           libdir="$(dirname "$real")"
