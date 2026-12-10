@@ -1,7 +1,7 @@
 # Shared-library C ABI (Bun `bun:ffi`)
 
-The TUI miner loads `libglyph_scorer.so` (Linux) or `libglyph_scorer.dylib` (macOS) directly
-over `bun:ffi`. The pool does **not** load the library: it calls the scorer's HTTP service. There
+The TUI miner loads `libglyph_scorer.so` (Linux x86-64) or `libglyph_scorer.dll`
+(Windows x86-64) directly over `bun:ffi`. The pool does **not** load the library: it calls the scorer's HTTP service. There
 is no subprocess, no stdio sidecar, no framing layer, and no socket on the FFI path. The header is [`include/glyph/scorer/glyph_scorer.h`](../include/glyph/scorer/glyph_scorer.h).
 
 ## ABI version
@@ -239,35 +239,33 @@ cmake --preset release && cmake --build --preset release
 bun examples/ffi/score.mjs
 ```
 
-The library path is `build/release/libglyph_scorer.so` on Linux and
-`build/release/libglyph_scorer.dylib` on macOS; override with `GLYPH_SCORER_LIB`.
+The library path is `build/release/libglyph_scorer.so` on Linux; override with
+`GLYPH_SCORER_LIB`. The Windows DLL is built by the `windows-x64` preset at
+`build/windows-x64/libglyph_scorer.dll`.
 
 ## Artifacts
 
 A scorer release is tagged `scorer-v<semver>` and publishes one library per target.
 Every library contains all compiled CPU paths and performs runtime dispatch; there is no
 user-selected AVX2/AVX-512 build. See [RELEASE.md](RELEASE.md) for the tag/version contract,
-workflow, manifest fields, and macOS install name.
+workflow, and manifest fields.
 
 | Platform | Library asset | CLI asset | CPU paths |
 | --- | --- | --- | --- |
-| Linux x86_64 | `libglyph_scorer-linux-x64.so` | `glyph-scorer-linux-x64` | AVX-512, AVX2, scalar |
-| Linux aarch64 | `libglyph_scorer-linux-arm64.so` | `glyph-scorer-linux-arm64` | scalar only |
-| macOS x86_64 | `libglyph_scorer-darwin-x64.dylib` | `glyph-scorer-darwin-x64` | AVX-512, AVX2, scalar |
-| macOS arm64 | `libglyph_scorer-darwin-arm64.dylib` | `glyph-scorer-darwin-arm64` | scalar only |
+| Linux x86-64 | `libglyph_scorer-linux-x64.so` | `glyph-scorer-linux-x64` | AVX-512, AVX2, scalar |
+| Windows x86-64 | `libglyph_scorer-windows-x64.dll` | not shipped | AVX-512, AVX2, scalar |
 
 The release also contains `SHA256SUMS`, `manifest.json`, `LICENSE`, `THIRD_PARTY.md`, and
-`QUBIC-CORE-LICENSE.md`. `manifest.json` records the version, 12-hex git SHA, ABI version,
-per-platform library/CLI names, SHA-256 values and `librarySoname`, the runtime CPU
-dispatch set, and the license/third-party notices. On Linux the SONAME is
-`libglyph_scorer.so.<ABI>`; the macOS install name is `@rpath/libglyph_scorer.dylib`.
-AArch64 is scalar-only in this release; there is no NEON kernel and the manifest does not
-claim one.
+`QUBIC-CORE-LICENSE.md`, plus one SPDX SBOM per platform. `manifest.json` records the
+version, 12-hex git SHA, ABI version, per-platform library/CLI names, SHA-256 values and
+`librarySoname`, the runtime CPU dispatch set, and the license/third-party notices. On
+Linux the SONAME is `libglyph_scorer.so.<ABI>`.
 
 The library file name inside a Bun install is the platform-local name
-(`libglyph_scorer.so` or `libglyph_scorer.dylib`). The macOS dylib install name is
-`@rpath/libglyph_scorer.dylib`; the miner loads it by absolute path beside its executable,
-so no `DYLD_LIBRARY_PATH` or rpath setup is required.
+(`libglyph_scorer.so` or `libglyph_scorer.dll`). The miner loads it by absolute path
+beside its executable, so no loader-path setup is required. The Windows DLL statically
+links libgcc/libstdc++ and depends only on the system DLLs; it has no MinGW runtime
+dependency.
 
 ### Licensing
 
@@ -275,9 +273,9 @@ The Glyph Pool repository code is Apache-2.0, but the x86 scorer compiles vendor
 `qubic/core` scoring kernels. That upstream code is source-available under the
 **Anti-Military License**, not Apache-2.0 and not OSI-approved. Redistributing an x86
 library requires the upstream license text (`QUBIC-CORE-LICENSE.md`), the modification
-notice (`THIRD_PARTY.md`), and compliance with its restrictions. AArch64 and the
-independent scalar fallback do not link the vendored x86 kernels, but the release still
-ships the notices with every asset. See [THIRD_PARTY.md](../THIRD_PARTY.md).
+notice (`THIRD_PARTY.md`), and compliance with its restrictions. Both release targets are
+x86-64 and link the vendored kernels, so every release ships those notices. See
+[THIRD_PARTY.md](../THIRD_PARTY.md).
 
 ### GPU
 
@@ -291,18 +289,13 @@ against the CPU paths before it is advertised; see [GPU.md](GPU.md).
 The miner release pipeline downloads the matching scorer asset and installs the library
 beside the Bun binary:
 
-1. Ship one library per target (`linux-x64`, `linux-arm64`, `darwin-arm64`; `darwin-x64`
-   is available for future miner targets).
-2. Place the platform-local library next to `glyph-miner`
-   (`libglyph_scorer.so` / `libglyph_scorer.dylib`).
-3. The miner resolves `GLYPH_SCORER_LIB`, then the executable directory, then
-   `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}`. It verifies the ABI
-   before use and reports `scorer.unavailable` when none loads; it never fabricates a
-   score.
+1. Ship one library per target (`linux-x64`, `windows-x64`).
+2. Place the platform-local library next to the miner executable
+   (`libglyph_scorer.so` / `libglyph_scorer.dll`).
+3. The miner resolves `GLYPH_SCORER_LIB`, then the executable directory, then the
+   platform cache location. It verifies the ABI before use and reports
+   `scorer.unavailable` when none loads; it never fabricates a score.
 4. Select CPU-only, GPU-only, or CPU+GPU with `glyph_scorer_capabilities()` and
    `glyph_scorer_select_backend()`; do not silently downgrade a GPU-only request.
-5. On macOS, the extracted/bundled library inherits the enclosing app or binary signing
-   policy; sign/notarize it with the app bundle. On Linux, install it mode `0755` beside
-   the binary and keep any writable cache copy outside the working directory.
-
-ARM64 currently has the scalar fallback only; a NEON kernel is future work.
+5. Install the library mode `0755` (or the platform equivalent) beside the binary and
+   keep any writable cache copy outside the working directory.

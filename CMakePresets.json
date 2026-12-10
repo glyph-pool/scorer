@@ -42,6 +42,19 @@
       }
     },
     {
+      "name": "windows-x64",
+      "displayName": "Windows x64 cross build (MinGW-w64)",
+      "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/mingw-w64-x86_64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "GLYPH_SCORER_BUILD_TESTS": "OFF",
+        "GLYPH_SCORER_BUILD_BENCH": "OFF",
+        "GLYPH_SCORER_REPRODUCIBLE": "ON",
+        "GLYPH_SCORER_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
       "name": "asan",
       "displayName": "Debug with AddressSanitizer and UndefinedBehaviorSanitizer",
       "inherits": "base",
@@ -99,6 +112,11 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "targets": ["glyph_scorer"]
     },
     {
       "name": "asan",

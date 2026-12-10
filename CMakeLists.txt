@@ -31,6 +31,20 @@ set(GLYPH_SCORER_SANITIZER
 )
 set_property(CACHE GLYPH_SCORER_SANITIZER PROPERTY STRINGS "address,undefined" "thread")
 
+# The Windows release DLL must be loadable on a machine that has no MinGW
+# runtime installed. Static libgcc/libstdc++ keep the DLL's dependency set to
+# the system DLLs (KERNEL32, msvcrt); the omitted PE timestamp makes repeated
+# cross-builds of the same source byte-identical.
+function(glyph_scorer_mingw_runtime target)
+    if(NOT MINGW)
+        return()
+    endif()
+    target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++)
+    if(GLYPH_SCORER_REPRODUCIBLE)
+        target_link_options(${target} PRIVATE -Wl,--no-insert-timestamp)
+    endif()
+endfunction()
+
 set(GLYPH_SCORER_GIT_SHA
     "000000000000"
     CACHE STRING
@@ -117,7 +131,7 @@ if(NOT GLYPH_SCORER_CORE_SOURCES)
 endif()
 
 # The ISA-specific translation units are added only on x86. Remove them from the
-# unconditional glob first so aarch64/arm64 never sees -mavx flags or the
+# unconditional glob first so a non-x86 build never sees -mavx flags or the
 # vendored x86 headers.
 list(
     REMOVE_ITEM GLYPH_SCORER_CORE_SOURCES
@@ -170,7 +184,8 @@ if(GLYPH_SCORER_X86)
 endif()
 target_link_libraries(glyph-scorer-core PUBLIC glyph-scorer-options)
 
-# The stable C ABI shared library loaded by Bun (libglyph_scorer.so / .dylib).
+# The stable C ABI shared library loaded by Bun
+# (libglyph_scorer.so on Linux, libglyph_scorer.dll on Windows).
 file(
     GLOB_RECURSE GLYPH_SCORER_ABI_SOURCES
     CONFIGURE_DEPENDS
@@ -198,17 +213,7 @@ set_target_properties(
 )
 target_compile_definitions(glyph_scorer PRIVATE GLYPH_SCORER_BUILDING=1)
 target_link_libraries(glyph_scorer PRIVATE glyph-scorer-core)
-if(APPLE)
-    # The library is dlopen()ed by absolute path, so this id is informational for
-    # the bundled layout (installer places it beside the miner executable).
-    # Keeping it @rpath-based means a future linked app bundle can embed it.
-    set_target_properties(
-        glyph_scorer
-        PROPERTIES MACOSX_RPATH ON
-                   INSTALL_NAME_DIR "@rpath"
-                   BUILD_WITH_INSTALL_RPATH ON
-    )
-endif()
+glyph_scorer_mingw_runtime(glyph_scorer)
 
 # HTTP/MessagePack library, used only by the service and CLI.
 file(
@@ -255,6 +260,7 @@ if(GLYPH_SCORER_CLI_SOURCES)
                    CXX_EXTENSIONS NO
                    OUTPUT_NAME glyph-scorer
     )
+    glyph_scorer_mingw_runtime(glyph-scorer)
 else()
     message(STATUS "glyph-scorer: no sources under src/cli; executable target not created")
 endif()
@@ -275,6 +281,7 @@ if(GLYPH_SCORER_BUILD_TESTS AND BUILD_TESTING)
             target_link_libraries(glyph-scorer-tests PRIVATE glyph-scorer-http)
         endif()
         target_include_directories(glyph-scorer-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        glyph_scorer_mingw_runtime(glyph-scorer-tests)
         add_test(NAME glyph-scorer-tests COMMAND glyph-scorer-tests)
     endif()
 endif()
@@ -300,6 +307,7 @@ if(GLYPH_SCORER_BUILD_BENCH)
                        CXX_STANDARD_REQUIRED YES
                        CXX_EXTENSIONS NO
         )
+        glyph_scorer_mingw_runtime(glyph-scorer-bench)
     endif()
 endif()
 

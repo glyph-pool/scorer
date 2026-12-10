@@ -64,7 +64,7 @@ documents the discrepancy in [docs/SCORING.md](docs/SCORING.md).
 
 | Surface | Purpose |
 | --- | --- |
-| `libglyph_scorer.so` / `.dylib` | Stable C ABI loaded by Bun (`bun:ffi`) in the TUI miner. The pool calls the HTTP service instead. |
+| `libglyph_scorer.so` / `libglyph_scorer.dll` | Stable C ABI loaded by Bun (`bun:ffi`) in the TUI miner. The pool calls the HTTP service instead. |
 | `glyph-scorer serve` | Internal HTTP/MessagePack service on `:4100`, used by the pool. |
 | `glyph-scorer score` | One-shot stdin/file MessagePack request to a MessagePack response. |
 | `glyph-scorer task-hash` | Canonical descriptor hash for a task map. |
@@ -107,12 +107,22 @@ cmake --build --preset release
 # build/release/libglyph_scorer.so, libglyph_scorer.so.2 (SONAME), glyph-scorer
 ```
 
-On macOS the shared library is `libglyph_scorer.dylib`. On Apple silicon the build has
-only the scalar fallback; on Intel Macs it includes AVX2/AVX-512 when the compiler
-supports the flags. The CI also cross-builds an aarch64 library to keep the non-x86 path
-compiling. The two ISA translation units rename the vendored `score_engine` namespace
+The two ISA translation units rename the vendored `score_engine` namespace
 (`score_engine_avx2`, `score_engine_avx512`) so their different template layouts never
 merge as COMDATs; `scripts/check_odr.sh` verifies the symbols.
+
+Windows x64 builds the release DLL the miner loads. The cross toolchain is MinGW-w64 on
+Ubuntu 24.04 (GCC 13; Ubuntu 22.04's MinGW is GCC 10 and cannot compile the vendored K12
+header). The `windows-x64` preset statically links libgcc/libstdc++ so the DLL has no
+MinGW runtime dependency:
+
+```bash
+sudo apt-get install --yes ninja-build g++-mingw-w64-x86-64
+cmake --preset windows-x64 -DGLYPH_SCORER_GIT_SHA="$(git rev-parse --short=12 HEAD)"
+cmake --build --preset windows-x64 --parallel
+# build/windows-x64/libglyph_scorer.dll
+sh scripts/package_release.sh windows-x64 build/windows-x64 dist
+```
 
 ## Test
 
@@ -172,8 +182,8 @@ on the high-acceptance fixture (`shift_limit=168`) rolling is ~8.7 s/walk, while
 frame-by-frame path would need `shift_limit+1` replays per mutation (about 28 minutes at
 168), so the benchmark refuses `--legacy` above `--shift 8`. A mutation-parallel/
 cone-folding AVX2 kernel is future work and is not shipped until it is proven bit-exact.
-AVX-512BW-only CPUs (no VBMI/GFNI) fall back to AVX2; ARM uses scalar until a NEON kernel
-is validated. Benchmark reporting rules are in
+AVX-512BW-only CPUs (no VBMI/GFNI) fall back to AVX2; CPUs without AVX2 use the scalar
+path. Benchmark reporting rules are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## FFI smoke test

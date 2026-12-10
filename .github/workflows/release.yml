@@ -50,38 +50,23 @@ jobs:
             exit 1
           fi
 
-  build:
-    name: Build ${{ matrix.platform }}
+  build-linux:
+    name: Build linux-x64
     needs: verify
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
       attestations: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            platform: linux-x64
-            library: libglyph_scorer-linux-x64.so
-            # Ubuntu 22.04's default g++ is 11; the vendored K12 header needs
-            # GCC 12+ (_andn_u64). g++-12 keeps the older glibc 2.35 baseline.
-            cxx: g++-12
-            packages: g++-12
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools (Linux)
-        if: runner.os == 'Linux'
-        env:
-          PACKAGES: ${{ matrix.packages }}
+      - name: Install build tools
         run: |
           sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          read -ra packages <<< "$PACKAGES"
-          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --yes ninja-build binutils file "${packages[@]}"
+          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --yes ninja-build binutils file g++-12
           # The project requires CMake >= 3.25; current images already ship it,
           # but a pinned older image must not silently fall through.
           if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
@@ -89,57 +74,39 @@ jobs:
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Install build tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja
-
       - name: Configure release
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          CXX_COMPILER: ${{ matrix.cxx }}
-        run: |
-          set -euo pipefail
-          args=(-DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}")
-          if [ -n "${CXX_COMPILER:-}" ]; then
-            args+=("-DCMAKE_CXX_COMPILER=${CXX_COMPILER}")
-          fi
-          case "$PLATFORM" in
-            darwin-*)
-              # Bun and the miner support macOS 13+; pin the dylibs so the
-              # artifact does not inherit the newer runner image baseline.
-              args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
-              ;;
-          esac
-          cmake --preset release "${args[@]}"
+        run: >
+          cmake --preset release
+          -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+          -DCMAKE_CXX_COMPILER=g++-12
 
       - name: Build release
         run: cmake --build --preset release --parallel
 
       - name: Package canonical artifacts
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: sh scripts/package_release.sh "$PLATFORM" build/release dist
+        run: sh scripts/package_release.sh linux-x64 build/release dist
+
+      - name: Verify glibc baseline
+        run: sh scripts/check_glibc_baseline.sh build/release/libglyph_scorer.so
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0
         with:
           path: dist
           format: spdx-json
-          output-file: dist/glyph-scorer-${{ matrix.platform }}.spdx.json
+          output-file: dist/glyph-scorer-linux-x64.spdx.json
           upload-artifact: false
           upload-release-assets: false
 
       - name: Verify CLI build identifier
         env:
-          PLATFORM: ${{ matrix.platform }}
           SHA: ${{ github.sha }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${TAG#scorer-v}"
           BASE_VERSION="${VERSION%%-*}"
-          binary="dist/glyph-scorer-${PLATFORM}"
-          actual="$("$binary" --version)"
+          actual="$(dist/glyph-scorer-linux-x64 --version)"
           expected="glyph-scorer ${BASE_VERSION}+g${SHA:0:12}"
           echo "$actual"
           if [ "$actual" != "$expected" ]; then
@@ -147,8 +114,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify install-tree SONAME symlinks (Linux)
-        if: runner.os == 'Linux'
+      - name: Verify install-tree SONAME symlinks
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -178,8 +144,6 @@ jobs:
 
       - name: Verify ABI, version and runtime CPU dispatch
         env:
-          PLATFORM: ${{ matrix.platform }}
-          LIBRARY: ${{ matrix.library }}
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
@@ -188,68 +152,152 @@ jobs:
           BASE_VERSION="${VERSION%%-*}"
           ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
           CPU_CAPABILITY="$(sed -n 's/^#define GLYPH_SCORER_BACKEND_CPU \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
-          [ -n "$ABI" ] && [ -n "$CPU_CAPABILITY" ] || {
+          if [ -z "$ABI" ] || [ -z "$CPU_CAPABILITY" ]; then
             echo "::error::cannot read ABI/capability constants from glyph_scorer.h"
             exit 1
-          }
-          export EXPECTED_ABI="$ABI"
-          export EXPECTED_CPU_CAPABILITY="$CPU_CAPABILITY"
-          export EXPECTED_VERSION="glyph-scorer ${BASE_VERSION}+g${SHA:0:12}"
-          cat > dist/smoke.mjs <<'EOF'
-          import { dlopen } from "bun:ffi";
-          const path = process.env.GLYPH_SCORER_LIB;
-          const lib = dlopen(path, {
-            glyph_scorer_version: { args: [], returns: "cstring" },
-            glyph_scorer_abi_version: { args: [], returns: "u32" },
-            glyph_scorer_cpu_backend: { args: [], returns: "cstring" },
-            glyph_scorer_capabilities: { args: [], returns: "u32" },
-          });
-          const abi = lib.symbols.glyph_scorer_abi_version();
-          const backend = lib.symbols.glyph_scorer_cpu_backend();
-          const version = lib.symbols.glyph_scorer_version();
-          const capabilities = lib.symbols.glyph_scorer_capabilities();
-          lib.close();
-          const expectedAbi = Number(process.env.EXPECTED_ABI);
-          const expectedCapabilities = Number(process.env.EXPECTED_CPU_CAPABILITY);
-          if (abi !== expectedAbi) throw new Error(`expected ABI ${expectedAbi}, got ${abi}`);
-          if (version !== process.env.EXPECTED_VERSION) {
-            throw new Error(`expected version '${process.env.EXPECTED_VERSION}', got '${version}'`);
-          }
-          if (!["avx512", "avx2", "scalar"].includes(backend)) {
-            throw new Error(`unknown CPU backend: ${backend}`);
-          }
-          if (capabilities !== expectedCapabilities) {
-            throw new Error(`CPU-only build must report capabilities=${expectedCapabilities}, got ${capabilities}`);
-          }
-          const expected = process.env.PLATFORM;
-          if ((expected === "linux-arm64" || expected === "darwin-arm64") && backend !== "scalar") {
-            throw new Error(`${expected} is scalar-only, reported ${backend}`);
-          }
-          console.log({ version, abi, backend, capabilities });
-          EOF
-          GLYPH_SCORER_LIB="dist/${LIBRARY}" bun dist/smoke.mjs
+          fi
+          GLYPH_SCORER_LIB=dist/libglyph_scorer-linux-x64.so \
+          EXPECTED_VERSION="glyph-scorer ${BASE_VERSION}+g${SHA:0:12}" \
+          EXPECTED_ABI="$ABI" \
+          EXPECTED_CPU_CAPABILITY="$CPU_CAPABILITY" \
+          bun scripts/smoke_c_abi.mjs
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/libglyph_scorer-${{ matrix.platform }}.*
-            dist/glyph-scorer-${{ matrix.platform }}
-            dist/glyph-scorer-${{ matrix.platform }}.spdx.json
+            dist/libglyph_scorer-linux-x64.so
+            dist/glyph-scorer-linux-x64
+            dist/glyph-scorer-linux-x64.spdx.json
 
       - name: Upload scorer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: glyph-scorer-${{ matrix.platform }}
+          name: glyph-scorer-linux-x64
           path: |
-            dist/libglyph_scorer-${{ matrix.platform }}.*
-            dist/glyph-scorer-${{ matrix.platform }}
-            dist/glyph-scorer-${{ matrix.platform }}.spdx.json
+            dist/libglyph_scorer-linux-x64.so
+            dist/glyph-scorer-linux-x64
+            dist/glyph-scorer-linux-x64.spdx.json
+          overwrite: true
           if-no-files-found: error
+
+  build-windows:
+    name: Build windows-x64
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 toolchain
+        run: |
+          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --yes ninja-build binutils file g++-mingw-w64-x86-64
+          if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
+            python3 -m pip install --user "cmake>=3.25"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Configure Windows cross build
+        run: >
+          cmake --preset windows-x64
+          -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
+
+      - name: Build Windows DLL
+        run: cmake --build --preset windows-x64 --parallel
+
+      - name: Package and verify the Windows C ABI
+        run: sh scripts/package_release.sh windows-x64 build/windows-x64 dist
+
+      - name: Verify Windows build identifier
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PROJECT_VERSION="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]\+\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          [ -n "$PROJECT_VERSION" ] || { echo "::error::cannot read project VERSION"; exit 1; }
+          expected="glyph-scorer ${PROJECT_VERSION}+g${SHA:0:12}"
+          if ! strings -a dist/libglyph_scorer-windows-x64.dll | grep -Fxq "$expected"; then
+            echo "::error::DLL does not contain build identifier '$expected'"
+            exit 1
+          fi
+          echo "$expected"
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: dist
+          format: spdx-json
+          output-file: dist/glyph-scorer-windows-x64.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/libglyph_scorer-windows-x64.dll
+            dist/glyph-scorer-windows-x64.spdx.json
+
+      - name: Upload scorer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glyph-scorer-windows-x64
+          path: |
+            dist/libglyph_scorer-windows-x64.dll
+            dist/glyph-scorer-windows-x64.spdx.json
+          overwrite: true
+          if-no-files-found: error
+
+  smoke-windows:
+    name: Smoke test windows-x64
+    needs: build-windows
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Windows DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: glyph-scorer-windows-x64
+          path: dist
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Run the Windows C ABI smoke test
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PROJECT_VERSION="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]\+\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
+          ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          CPU_CAPABILITY="$(sed -n 's/^#define GLYPH_SCORER_BACKEND_CPU \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
+          if [ -z "$PROJECT_VERSION" ] || [ -z "$ABI" ] || [ -z "$CPU_CAPABILITY" ]; then
+            echo "::error::cannot read version/ABI constants"
+            exit 1
+          fi
+          GLYPH_SCORER_LIB="$GITHUB_WORKSPACE/dist/libglyph_scorer-windows-x64.dll" \
+          EXPECTED_VERSION="glyph-scorer ${PROJECT_VERSION}+g${SHA:0:12}" \
+          EXPECTED_ABI="$ABI" \
+          EXPECTED_CPU_CAPABILITY="$CPU_CAPABILITY" \
+          bun scripts/smoke_c_abi.mjs
 
   release:
     name: Publish scorer release
-    needs: build
+    needs: [build-linux, build-windows, smoke-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -261,22 +309,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Build Windows scorer DLL
-        run: |
-          set -euo pipefail
-          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true update
-          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true install --yes ninja-build cmake g++-mingw-w64-x86-64
-          cmake -S . -B build/release-windows \
-            -DCMAKE_SYSTEM_NAME=Windows \
-            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
-            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DGLYPH_SCORER_BUILD_TESTS=OFF \
-            -DGLYPH_SCORER_BUILD_BENCH=OFF \
-            -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
-          cmake --build build/release-windows --target glyph_scorer --parallel
-          cp build/release-windows/libglyph_scorer.dll dist/libglyph_scorer-windows-x64.dll
-
 
       - name: Generate and verify checksums, manifest and notices
         env:
@@ -288,46 +320,57 @@ jobs:
           VERSION="${TAG#scorer-v}"
           ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
           test -n "$ABI"
+          COMMIT_TIME="$(git show -s --format=%cI "$COMMIT")"
+          test -n "$COMMIT_TIME"
           cp LICENSE dist/LICENSE
           cp THIRD_PARTY.md dist/THIRD_PARTY.md
           cp third_party/qubic_core/LICENSE.md dist/QUBIC-CORE-LICENSE.md
-          python3 - "$VERSION" "$ABI" "$COMMIT" "$REPOSITORY" <<'PY'
+          python3 - "$VERSION" "$ABI" "$COMMIT" "$REPOSITORY" "$COMMIT_TIME" <<'PY'
           import hashlib, json, os, sys
           from datetime import datetime, timezone
-          version, abi, commit, repo = sys.argv[1:5]
+          version, abi, commit, repo, commit_time = sys.argv[1:6]
+
           def sha(path):
               return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
           def size(path):
               return os.path.getsize(path)
+
           base = f"https://github.com/{repo}/releases/download/scorer-v{version}"
           platforms = {}
-          for key, lib, cli in [
-              ("linux-x64", "libglyph_scorer-linux-x64.so", "glyph-scorer-linux-x64"),
-              ("windows-x64", "libglyph_scorer-windows-x64.dll", None),
-          ]:
-              entry = {
-                  "library": lib,
-                  "libraryUrl": f"{base}/{lib}",
-                  "librarySha256": sha(f"dist/{lib}"),
-                  "librarySize": size(f"dist/{lib}"),
-                  "cpuDispatch": ["avx512", "avx2", "scalar"],
-              }
-              if cli:
-                  entry["librarySoname"] = f"libglyph_scorer.so.{abi}"
-                  entry.update({
-                      "cli": cli,
-                      "cliUrl": f"{base}/{cli}",
-                      "cliSha256": sha(f"dist/{cli}"),
-                      "cliSize": size(f"dist/{cli}"),
-                  })
-              platforms[key] = entry
+          linux = {
+              "library": "libglyph_scorer-linux-x64.so",
+              "libraryUrl": f"{base}/libglyph_scorer-linux-x64.so",
+              "librarySha256": sha("dist/libglyph_scorer-linux-x64.so"),
+              "librarySize": size("dist/libglyph_scorer-linux-x64.so"),
+              "librarySoname": f"libglyph_scorer.so.{abi}",
+              "cli": "glyph-scorer-linux-x64",
+              "cliUrl": f"{base}/glyph-scorer-linux-x64",
+              "cliSha256": sha("dist/glyph-scorer-linux-x64"),
+              "cliSize": size("dist/glyph-scorer-linux-x64"),
+              "cpuDispatch": ["avx512", "avx2", "scalar"],
+          }
+          windows = {
+              "library": "libglyph_scorer-windows-x64.dll",
+              "libraryUrl": f"{base}/libglyph_scorer-windows-x64.dll",
+              "librarySha256": sha("dist/libglyph_scorer-windows-x64.dll"),
+              "librarySize": size("dist/libglyph_scorer-windows-x64.dll"),
+              "cpuDispatch": ["avx512", "avx2", "scalar"],
+          }
+          platforms["linux-x64"] = linux
+          platforms["windows-x64"] = windows
+          published_at = (
+              datetime.fromisoformat(commit_time)
+              .astimezone(timezone.utc)
+              .strftime("%Y-%m-%dT%H:%M:%SZ")
+          )
           manifest = {
               "schema": 1,
               "product": "glyph-scorer",
               "version": version,
               "gitSha": commit[:12],
               "abiVersion": int(abi),
-              "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "publishedAt": published_at,
               "license": {"name": "Apache-2.0", "file": "LICENSE", "scope": "Glyph Pool repository code"},
               "thirdParty": [{
                   "name": "qubic/core",
@@ -341,11 +384,12 @@ jobs:
           with open("dist/manifest.json", "w") as fh:
               json.dump(manifest, fh, indent=2)
           lines = []
-          for key in ("linux-x64", "windows-x64"):
-              for kind in ("library", "cli"):
-                  name = platforms[key].get(kind)
-                  if name:
-                      lines.append(f"{sha('dist/' + name)}  {name}")
+          for name in (
+              "libglyph_scorer-linux-x64.so",
+              "glyph-scorer-linux-x64",
+              "libglyph_scorer-windows-x64.dll",
+          ):
+              lines.append(f"{sha('dist/' + name)}  {name}")
           with open("dist/SHA256SUMS", "w") as fh:
               fh.write("\n".join(lines) + "\n")
           PY
@@ -357,11 +401,15 @@ jobs:
             and .version == $version
             and .abiVersion == $abi
             and (.gitSha | test("^[0-9a-f]{12}$"))
+            and (.publishedAt | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
             and (.platforms | keys == ["linux-x64", "windows-x64"])
+            and .platforms["linux-x64"].librarySoname == "libglyph_scorer.so.\($abi)"
+            and (.platforms["windows-x64"] | has("cli") | not)
             and ([.platforms[].librarySha256] | all(test("^[0-9a-f]{64}$")))
+            and ([.platforms[] | .cliSha256? // empty] | all(test("^[0-9a-f]{64}$")))
           ' manifest.json
 
-      - name: Publish versioned release
+      - name: Publish versioned release (idempotent)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -369,20 +417,39 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#scorer-v}"
           ABI="$(sed -n 's/^#define GLYPH_SCORER_ABI_VERSION \([0-9][0-9]*\)u.*/\1/p' include/glyph/scorer/glyph_scorer.h)"
-          ARGS=(--title "Glyph Pool scorer $VERSION" --verify-tag)
-          if [[ "$VERSION" == *-* ]]; then
-            ARGS+=(--prerelease)
-          else
-            ARGS+=(--latest)
-          fi
-          gh release create "$TAG" "${ARGS[@]}" \
-            --notes "Scorer $VERSION, ABI $ABI. CPU-only, Linux x86-64 and Windows x86-64. Both libraries contain AVX-512/AVX2/scalar paths with runtime dispatch. See manifest.json for checksums and THIRD_PARTY.md plus QUBIC-CORE-LICENSE.md for the vendored qubic/core license terms." \
-            dist/libglyph_scorer-linux-x64.so \
-            dist/glyph-scorer-linux-x64 \
-            dist/glyph-scorer-linux-x64.spdx.json \
-            dist/libglyph_scorer-windows-x64.dll \
-            dist/SHA256SUMS \
-            dist/manifest.json \
-            dist/LICENSE \
-            dist/THIRD_PARTY.md \
+          ASSETS=(
+            dist/libglyph_scorer-linux-x64.so
+            dist/glyph-scorer-linux-x64
+            dist/glyph-scorer-linux-x64.spdx.json
+            dist/libglyph_scorer-windows-x64.dll
+            dist/glyph-scorer-windows-x64.spdx.json
+            dist/SHA256SUMS
+            dist/manifest.json
+            dist/LICENSE
+            dist/THIRD_PARTY.md
             dist/QUBIC-CORE-LICENSE.md
+          )
+          for asset in "${ASSETS[@]}"; do
+            test -s "$asset" || { echo "::error::missing release asset $asset"; exit 1; }
+          done
+          NOTES="Scorer $VERSION, ABI $ABI. CPU-only, Linux x86-64 and Windows x86-64. Both libraries contain AVX-512/AVX2/scalar paths with runtime dispatch. See manifest.json for checksums and THIRD_PARTY.md plus QUBIC-CORE-LICENSE.md for the vendored qubic/core license terms."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            EDIT=(--title "Glyph Pool scorer $VERSION" --notes "$NOTES")
+            if [[ "$VERSION" == *-* ]]; then
+              EDIT+=(--prerelease)
+            else
+              EDIT+=(--latest)
+            fi
+            gh release edit "$TAG" "${EDIT[@]}"
+            echo "updated existing release $TAG"
+          else
+            ARGS=(--title "Glyph Pool scorer $VERSION" --notes "$NOTES" --verify-tag)
+            if [[ "$VERSION" == *-* ]]; then
+              ARGS+=(--prerelease)
+            else
+              ARGS+=(--latest)
+            fi
+            gh release create "$TAG" "${ARGS[@]}" "${ASSETS[@]}"
+            echo "created release $TAG"
+          fi
