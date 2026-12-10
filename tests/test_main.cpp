@@ -293,15 +293,15 @@ void test_root_vector() {
 }
 
 struct TinyParams {
-    static constexpr std::uint64_t numberOfInputNeurons = 1;
+    [[maybe_unused]] static constexpr std::uint64_t numberOfInputNeurons = 1;
     static constexpr std::uint64_t numberOfOutputNeurons = 1;
-    static constexpr std::uint64_t sequenceLength = 36;
+    [[maybe_unused]] static constexpr std::uint64_t sequenceLength = 36;
     static constexpr std::uint64_t windowWidth = 32;
     static constexpr std::uint64_t maxNumberOfTicks = 1000;
     static constexpr std::uint64_t numberOfNeighbors = 3;
     static constexpr std::uint64_t populationThreshold = 16;
     static constexpr std::uint64_t numberOfMutations = 8;
-    static constexpr std::uint32_t solutionThreshold = 10;
+    [[maybe_unused]] static constexpr std::uint32_t solutionThreshold = 10;
     static constexpr std::uint64_t shiftCap = 4;
     static constexpr std::uint64_t numberOfLinks = populationThreshold * numberOfNeighbors;
     static constexpr std::uint64_t lutSize = 27;
@@ -310,15 +310,15 @@ struct TinyParams {
 };
 
 struct JamParams {
-    static constexpr std::uint64_t numberOfInputNeurons = 1;
+    [[maybe_unused]] static constexpr std::uint64_t numberOfInputNeurons = 1;
     static constexpr std::uint64_t numberOfOutputNeurons = 1;
-    static constexpr std::uint64_t sequenceLength = 36;
+    [[maybe_unused]] static constexpr std::uint64_t sequenceLength = 36;
     static constexpr std::uint64_t windowWidth = 32;
     static constexpr std::uint64_t maxNumberOfTicks = 10;  // every replay times out
     static constexpr std::uint64_t numberOfNeighbors = 3;
     static constexpr std::uint64_t populationThreshold = 16;
     static constexpr std::uint64_t numberOfMutations = 8;
-    static constexpr std::uint32_t solutionThreshold = 10;
+    [[maybe_unused]] static constexpr std::uint32_t solutionThreshold = 10;
     static constexpr std::uint64_t shiftCap = 4;
     static constexpr std::uint64_t numberOfLinks = populationThreshold * numberOfNeighbors;
     static constexpr std::uint64_t lutSize = 27;
