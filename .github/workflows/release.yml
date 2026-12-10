@@ -63,31 +63,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      # Build on the oldest glibc the miner supports. The runner image is free
+      # to move forward; the shared library's symbol versions must not.
+      - name: Build Linux release on glibc 2.31 baseline
+        env:
+          SHA: ${{ github.sha }}
         run: |
-          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout 240 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --yes ninja-build binutils file g++-12
-          # The project requires CMake >= 3.25; current images already ship it,
-          # but a pinned older image must not silently fall through.
-          if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | awk 'NR==1 {split($3, v, "."); exit !(v[1] > 3 || (v[1] == 3 && v[2] >= 25))}'; then
-            python3 -m pip install --user "cmake>=3.25"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-
-      - name: Configure release
-        run: >
-          cmake --preset release
-          -DGLYPH_SCORER_GIT_SHA="${GITHUB_SHA:0:12}"
-          -DCMAKE_CXX_COMPILER=g++-12
-
-      - name: Build release
-        run: cmake --build --preset release --parallel
-
-      - name: Package canonical artifacts
-        run: sh scripts/package_release.sh linux-x64 build/release dist
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:20.04 bash -lc "
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq build-essential g++-10 ninja-build curl ca-certificates python3-pip file binutils
+            python3 -m pip install -q 'cmake>=3.25'
+            export PATH=\"\$HOME/.local/bin:\$PATH\"
+            cmake --preset release -DCMAKE_CXX_COMPILER=g++-10 -DGLYPH_SCORER_GIT_SHA=${SHA:0:12}
+            cmake --build --preset release --parallel 4
+            sh scripts/package_release.sh linux-x64 build/release dist
+          "
 
       - name: Verify glibc baseline
-        run: sh scripts/check_glibc_baseline.sh build/release/libglyph_scorer.so
+        env:
+          MAX_GLIBC: "2.31"
+        run: sh scripts/check_glibc_baseline.sh dist/libglyph_scorer-linux-x64.so
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0
@@ -113,6 +110,11 @@ jobs:
             echo "::error::expected build identifier '$expected', got '$actual'"
             exit 1
           fi
+
+      - name: Install CMake for install-tree verification
+        run: |
+          python3 -m pip install --user "cmake>=3.25"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Verify install-tree SONAME symlinks
         env:

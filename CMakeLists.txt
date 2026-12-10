@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     glyph-scorer
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "Glyph Pool bpp9000 re-scoring engine"
     HOMEPAGE_URL "https://pool.glyphq.org"
     LANGUAGES CXX
@@ -165,6 +165,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x86_64h)$")
 endif()
 
 add_library(glyph-scorer-core STATIC ${GLYPH_SCORER_CORE_SOURCES})
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11)
+    # GCC 10's immintrin does not expose the double-underscore BMI spelling used
+    # by qubic/core; the builtin is the same instruction.
+    target_compile_definitions(glyph-scorer-core PRIVATE _andn_u64=__andn_u64)
+endif()
 add_library(glyph::scorer-core ALIAS glyph-scorer-core)
 set_target_properties(
     glyph-scorer-core

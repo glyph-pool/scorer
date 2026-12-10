@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__x86_64__) && defined(__GNUC__) && __GNUC__ < 11
+#include <cpuid.h>
+#endif
+
 namespace glyph::scorer::core_bridge {
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -53,11 +57,27 @@ int forced_backend() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 namespace {
 
+bool cpu_has_lzcnt() noexcept {
+#if defined(__GNUC__) && __GNUC__ >= 11
+    return __builtin_cpu_supports("lzcnt");
+#elif defined(__x86_64__)
+    unsigned int eax = 0;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    if (__get_cpuid_max(0x80000000u, nullptr) < 0x80000001u) return false;
+    __cpuid(0x80000001u, eax, ebx, ecx, edx);
+    return (ecx & (1u << 5)) != 0;  // LZCNT is the ABM bit.
+#else
+    return false;
+#endif
+}
+
 bool cpu_has_avx2() noexcept {
     static const bool available = [] {
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") &&
-               __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
+               __builtin_cpu_supports("bmi2") && cpu_has_lzcnt();
     }();
     return available;
 }
@@ -72,7 +92,7 @@ bool cpu_has_avx512() noexcept {
                __builtin_cpu_supports("avx512dq") &&
                __builtin_cpu_supports("avx512vbmi") &&
                __builtin_cpu_supports("gfni") && __builtin_cpu_supports("bmi") &&
-               __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
+               __builtin_cpu_supports("bmi2") && cpu_has_lzcnt();
     }();
     return available;
 }
