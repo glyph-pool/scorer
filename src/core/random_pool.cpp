@@ -1,15 +1,16 @@
 #include "glyph/scorer/random_pool.hpp"
 
 #include <bit>
+#include <cerrno>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <new>
-#include <thread>
+#include <string>
+#include <cstdio>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -66,27 +67,51 @@ std::string seed_hex(const std::uint8_t seed[32]) {
     return out;
 }
 
-bool write_pool_file(const std::filesystem::path& path, const std::uint8_t* bytes) {
-    const auto temporary = path.string() + "." +
-                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-                           ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    if (!file) return false;
-    file.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(RandomPool::kBytes));
-    file.flush();
-    if (!file) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        return false;
+#if !defined(_WIN32)
+bool make_directories(const std::string& path) {
+    std::string current;
+    for (std::size_t i = 0; i <= path.size(); ++i) {
+        if (i == path.size() || path[i] == '/') {
+            if (!current.empty()) {
+                if (::mkdir(current.c_str(), 0700) != 0 && errno != EEXIST) return false;
+            }
+        }
+        if (i < path.size()) current.push_back(path[i]);
     }
-    file.close();
-    std::error_code error;
-    std::filesystem::rename(temporary, path, error);
-    return !error;
+    return true;
 }
 
-std::shared_ptr<const std::uint8_t[]> map_pool_file(const std::filesystem::path& path) {
-#if !defined(_WIN32)
+bool cached_size_ok(const std::string& path) {
+    struct stat info {};
+    return ::stat(path.c_str(), &info) == 0 &&
+           static_cast<std::uint64_t>(info.st_size) == RandomPool::kBytes;
+}
+
+bool write_pool_file(const std::string& path, const std::uint8_t* bytes) {
+    const std::string temporary = path + "." + std::to_string(::getpid()) + ".tmp";
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    std::size_t offset = 0;
+    while (offset < RandomPool::kBytes) {
+        const ssize_t written =
+            ::write(fd, bytes + offset, RandomPool::kBytes - offset);
+        if (written <= 0) {
+            ::close(fd);
+            ::unlink(temporary.c_str());
+            return false;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    ::fsync(fd);
+    ::close(fd);
+    if (::rename(temporary.c_str(), path.c_str()) != 0) {
+        ::unlink(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<const std::uint8_t[]> map_pool_file(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return {};
     void* mapping = ::mmap(nullptr, RandomPool::kBytes, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -97,52 +122,51 @@ std::shared_ptr<const std::uint8_t[]> map_pool_file(const std::filesystem::path&
         [](const std::uint8_t* pointer) {
             ::munmap(const_cast<std::uint8_t*>(pointer), RandomPool::kBytes);
         });
-#else
-    (void)path;
-    return {};
-#endif
 }
+#endif
 
 std::shared_ptr<const RandomPool> derive_cached(const std::uint8_t seed[32]) {
+#if defined(_WIN32)
+    return std::shared_ptr<const RandomPool>(new RandomPool(seed));
+#else
     const char* configured = std::getenv("GLYPH_SCORER_POOL_CACHE");
     if (configured == nullptr || *configured == '\0') {
         return std::shared_ptr<const RandomPool>(new RandomPool(seed));
     }
-    std::filesystem::path directory(configured);
-    std::error_code error;
-    std::filesystem::create_directories(directory, error);
-    const auto path = directory / (seed_hex(seed) + ".pool");
-    if (std::filesystem::file_size(path, error) == RandomPool::kBytes && !error) {
+    const std::string directory(configured);
+    if (!make_directories(directory)) {
+        return std::shared_ptr<const RandomPool>(new RandomPool(seed));
+    }
+    const std::string path = directory + "/" + seed_hex(seed) + ".pool";
+    if (cached_size_ok(path)) {
         if (auto mapped = map_pool_file(path)) {
             return std::shared_ptr<const RandomPool>(new RandomPool(seed, std::move(mapped)));
         }
     }
 
-    const auto lock = path.string() + ".lock";
-    const bool owner = std::filesystem::create_directory(lock, error) && !error;
+    const std::string lock = path + ".lock";
+    const bool owner = ::mkdir(lock.c_str(), 0700) == 0;
     if (!owner) {
         // Wait for the owning process to finish; never build seven 512 MiB
         // pools concurrently on a two-core host.
         for (int attempt = 0; attempt < 1200; ++attempt) {
-            if (std::filesystem::file_size(path, error) == RandomPool::kBytes && !error) {
+            if (cached_size_ok(path)) {
                 if (auto mapped = map_pool_file(path)) {
                     return std::shared_ptr<const RandomPool>(
                         new RandomPool(seed, std::move(mapped)));
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ::usleep(100'000);
         }
     }
 
     auto derived = std::shared_ptr<const RandomPool>(new RandomPool(seed));
     if (owner) {
-        if (!write_pool_file(path, derived->bytes())) {
-            // A cache miss is not fatal; several workers may derive after a
-            // short stall, but correctness is unaffected.
-        }
-        std::filesystem::remove(lock, error);
+        (void)write_pool_file(path, derived->bytes());
+        ::rmdir(lock.c_str());
     }
     return derived;
+#endif
 }
 
 }  // namespace
