@@ -58,12 +58,11 @@ __device__ __forceinline__ uint32_t nonce_budget(const uint8_t* nonce) {
     return static_cast<uint32_t>(nonce[2]);
 }
 
-// Shared state for one nonce. 45,624 bytes: one block per SM on every
-// supported Ampere/Ada device.
+// Shared state for one nonce. The 27 KiB LUT is invariant across nonces and
+// stays in global/L2 memory; this leaves ~18 KiB per block.
 struct Shared {
     uint16_t neighbor[N_LINKS];
     uint8_t initial[N_POP];
-    uint8_t lut[N_POP * kLutSize];
     uint8_t out[N_POP];
     uint8_t prev[N_POP];
     uint8_t ring[N_WINDOW];
@@ -76,7 +75,7 @@ struct Shared {
 };
 static_assert(sizeof(Shared) <= 48 * 1024, "one nonce state must fit the default shared-memory limit");
 
-__device__ void tick(Shared& s, int tid, int threads) {
+__device__ void tick(Shared& s, const uint8_t* lut, int tid, int threads) {
     for (int n = tid; n < N_POP; n += threads) {
         s.prev[n] = s.out[n];
     }
@@ -86,15 +85,16 @@ __device__ void tick(Shared& s, int tid, int threads) {
         const uint32_t t0 = s.prev[s.neighbor[base + 0]];
         const uint32_t t1 = s.prev[s.neighbor[base + 1]];
         const uint32_t t2 = s.prev[s.neighbor[base + 2]];
-        s.out[n] = s.lut[n * kLutSize + static_cast<int>(t0 + 3 * t1 + 9 * t2)];
+        s.out[n] = lut[n * kLutSize + static_cast<int>(t0 + 3 * t1 + 9 * t2)];
     }
     __syncthreads();
 }
 
 // One replay from tick 0, sliding the graded frame while it is mastered.
 // Mirrors Bpp9000Engine::advance_impl exactly.
-__device__ Rating advance(Shared& s, const uint8_t* targets, uint32_t control,
-                          uint32_t output, uint32_t shift_limit, int tid, int threads) {
+__device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
+                          uint32_t control, uint32_t output, uint32_t shift_limit,
+                          int tid, int threads) {
     const uint32_t frame0 = s.shift;
     for (int n = tid; n < N_POP; n += threads) s.out[n] = s.initial[n];
     __syncthreads();
@@ -114,7 +114,7 @@ __device__ Rating advance(Shared& s, const uint8_t* targets, uint32_t control,
             __syncthreads();
             return Rating{s.error, s.shift};
         }
-        tick(s, tid, threads);
+        tick(s, lut, tid, threads);
 
         if (tid == 0) {
             if (s.out[control] != 2) {
@@ -170,6 +170,7 @@ __device__ void rollback(Shared& s, int count) {
 }
 
 __global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
+                             const uint8_t* __restrict__ parent_lut,
                              const uint8_t* __restrict__ targets,
                              const uint64_t* __restrict__ seeds,
                              const uint8_t* __restrict__ nonces,
@@ -193,9 +194,7 @@ __global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
         s.neighbor[i] = reinterpret_cast<const uint16_t*>(parent_ann)[i];
     }
     const uint8_t* parent_initial = parent_ann + N_LINKS * 2;
-    const uint8_t* parent_lut = parent_initial + N_POP;
     for (int i = tid; i < N_POP; i += threads) s.initial[i] = parent_initial[i];
-    for (int i = tid; i < N_POP * kLutSize; i += threads) s.lut[i] = parent_lut[i];
     __syncthreads();
 
     const uint8_t* nonce = nonces + static_cast<size_t>(nonce_index) * 32;
@@ -203,7 +202,7 @@ __global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
     const uint32_t L = static_cast<uint32_t>(nonce_changes(nonce));
     const uint32_t K = nonce_budget(nonce);
 
-    Rating cur = advance(s, targets, control, output, shift_limit, tid, threads);
+    Rating cur = advance(s, parent_lut, targets, control, output, shift_limit, tid, threads);
     Rating best = cur;
     if (tid == 0) {
         s.error = cur.error;
@@ -221,7 +220,8 @@ __global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
         }
         __syncthreads();
 
-        const Rating r = advance(s, targets, control, output, shift_limit, tid, threads);
+        const Rating r =
+            advance(s, parent_lut, targets, control, output, shift_limit, tid, threads);
 
         if (tid == 0) {
             const bool accepted = s.abort == 0 && valid(r) &&
@@ -278,12 +278,13 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
              cudaMemcpy(d_nonces, nonces, nonce_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (ok) {
-        // 512 threads/block gives two resident blocks per SM on sm_86 while
-        // keeping the shared-state footprint unchanged. The scalar 256-thread
-        // launch left half the warp slots idle behind two barriers per tick.
-        score_kernel<<<static_cast<unsigned>(nonce_count), 512>>>(
-            d_parent, d_targets, d_seeds, d_nonces, static_cast<uint32_t>(nonce_count),
-            control, output, shift_limit, parent_shift, d_errors, d_shifts);
+        // Keeping the invariant 27 KiB LUT in global/L2 memory drops shared
+        // state to ~18 KiB, so 256-thread blocks reach five resident blocks
+        // per SM (1280 threads) instead of two.
+        score_kernel<<<static_cast<unsigned>(nonce_count), 256>>>(
+            d_parent, d_parent + N_LINKS * 2 + N_POP, d_targets, d_seeds, d_nonces,
+            static_cast<uint32_t>(nonce_count), control, output, shift_limit,
+            parent_shift, d_errors, d_shifts);
         ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
     }
     if (ok) {
