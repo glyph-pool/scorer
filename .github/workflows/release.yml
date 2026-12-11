@@ -161,6 +161,9 @@ jobs:
           bun scripts/smoke_c_abi.mjs
 
       - name: Attest build provenance
+        # A transparency-log outage must not block the release; the assets and
+        # checksums are still published.
+        continue-on-error: true
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -236,6 +239,9 @@ jobs:
           upload-release-assets: false
 
       - name: Attest build provenance
+        # A transparency-log outage must not block the release; the assets and
+        # checksums are still published.
+        continue-on-error: true
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
