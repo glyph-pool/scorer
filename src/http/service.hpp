@@ -87,6 +87,15 @@ class ScoreService {
     [[nodiscard]] HttpResponse handle_batch(std::span<const std::uint8_t> body);
     [[nodiscard]] HttpResponse handle_validate_nonce(std::span<const std::uint8_t> body);
     [[nodiscard]] HttpResponse handle_task_hash(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_ann_shape(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_probe(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_cprobe(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_probe_impl(std::span<const std::uint8_t> body,
+                                                 bool readout_only);
+    [[nodiscard]] HttpResponse handle_moves(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_derive_root(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_changes(std::span<const std::uint8_t> body);
+    [[nodiscard]] HttpResponse handle_craft(std::span<const std::uint8_t> body);
 
     [[nodiscard]] std::shared_ptr<const Context> acquire_context(
         const std::array<std::uint8_t, 32>& seed, const Deadline& deadline, bool& busy);

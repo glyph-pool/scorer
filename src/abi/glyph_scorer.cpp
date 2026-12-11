@@ -1,5 +1,6 @@
 #include "glyph/scorer/glyph_scorer.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -9,22 +10,18 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "glyph/scorer/ann.hpp"
 #include "glyph/scorer/backend.hpp"
 #include "glyph/scorer/context.hpp"
+#include "glyph/scorer/craft.hpp"
+#include "glyph/scorer/neuron.hpp"
 #include "glyph/scorer/nonce.hpp"
 #include "glyph/scorer/scorer.hpp"
 #include "glyph/scorer/task.hpp"
 #include "glyph/scorer/version.hpp"
 
-namespace glyph::scorer {
-bool probe_rewires(const Context& context, const std::uint8_t* targets,
-                   std::size_t targets_len, std::uint32_t shift_limit,
-                   const std::uint8_t* parent_ann, std::uint32_t parent_shift,
-                   const std::uint32_t* slots, const std::uint32_t* targets_neurons,
-                   std::size_t count, std::uint32_t* errors, std::uint32_t* shifts);
-}
 
 #if defined(GLYPH_SCORER_ENABLE_CUDA)
 namespace glyph::scorer::cuda {
@@ -345,6 +342,7 @@ const char* glyph_scorer_strerror(int32_t code) {
         case GLYPH_SCORER_ERR_INTERNAL: return "internal error";
         case GLYPH_SCORER_ERR_BUSY: return "scorer busy";
         case GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE: return "requested backend is unavailable";
+        case GLYPH_SCORER_ERR_COUPLED: return "output is in the control closure";
         default: return "unknown error";
     }
 }
@@ -730,49 +728,19 @@ extern "C" int32_t glyph_scorer_ann_shape(
         write_error(error, error_len, "no active scoring context");
         return GLYPH_SCORER_ERR_NO_CONTEXT;
     }
-    if (glyph_scorer_validate_ann(ann, ann_len, error, error_len) != GLYPH_SCORER_OK) {
+    glyph::scorer::Ann decoded;
+    const auto ann_error = glyph::scorer::decode_ann(
+        std::span<const std::uint8_t>(ann, ann == nullptr ? 0 : ann_len), decoded);
+    if (ann_error != glyph::scorer::AnnError::None) {
+        write_error(error, error_len, glyph::scorer::ann_error_message(ann_error));
         return GLYPH_SCORER_ERR_ANN;
     }
-    constexpr uint32_t kPopulation = 1024;
-    constexpr uint32_t kNeighbors = 3;
-    const auto* sources = reinterpret_cast<const uint16_t*>(ann);
-    const uint32_t control = context->control_index();
-    const uint32_t output = context->output_index();
-    auto closure = [&](uint32_t start, const std::array<bool, kPopulation>* stop) {
-        std::array<bool, kPopulation> seen{};
-        std::array<uint32_t, kPopulation> stack{};
-        size_t top = 0;
-        seen[start] = true;
-        stack[top++] = start;
-        while (top > 0) {
-            const uint32_t neuron = stack[--top];
-            for (uint32_t k = 0; k < kNeighbors; ++k) {
-                const uint32_t source = sources[neuron * kNeighbors + k];
-                if ((stop == nullptr || !(*stop)[source]) && !seen[source]) {
-                    seen[source] = true;
-                    stack[top++] = source;
-                }
-            }
-        }
-        uint32_t count = 0;
-        for (bool value : seen) count += value ? 1 : 0;
-        return std::pair{seen, count};
-    };
-    const auto core = closure(control, nullptr);
-    const auto cone_full = closure(output, &core.first);
-    const uint32_t cone = cone_full.second;
-    uint32_t readers = 0;
-    for (uint32_t n = 0; n < kPopulation; ++n) {
-        if (!core.first[n]) continue;
-        for (uint32_t k = 0; k < kNeighbors; ++k) {
-            if (sources[n * kNeighbors + k] == output) ++readers;
-        }
-    }
-    *out_core = core.second;
-    *out_cone = cone;
-    *out_readers = readers;
-    *out_coupled = core.first[output] ? 1u : 0u;
-    *out_free = kPopulation - core.second - cone;
+    const glyph::scorer::AnnShape shape = glyph::scorer::ann_shape(*context, decoded);
+    *out_core = shape.core;
+    *out_cone = shape.cone;
+    *out_readers = shape.readers;
+    *out_coupled = shape.coupled;
+    *out_free = shape.free;
     return GLYPH_SCORER_OK;
 }
 
@@ -802,5 +770,322 @@ extern "C" int32_t glyph_scorer_probe(
         write_error(error, error_len, "probe could not rate every rewire");
         return GLYPH_SCORER_ERR_INTERNAL;
     }
+    return GLYPH_SCORER_OK;
+}
+
+extern "C" int32_t glyph_scorer_derive_root_active(
+    const uint8_t* public_key, uint8_t* out_ann, size_t out_ann_len, char* error,
+    size_t error_len) {
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (public_key == nullptr || out_ann == nullptr ||
+        out_ann_len != GLYPH_SCORER_ANN_BYTES) {
+        write_error(error, error_len, "public_key/out_ann invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    try {
+        std::array<std::uint8_t, 32> key{};
+        std::memcpy(key.data(), public_key, key.size());
+        const glyph::scorer::Ann ann = glyph::scorer::derive_root_ann(*context, key);
+        glyph::scorer::encode_ann(ann, std::span<std::uint8_t>(out_ann, out_ann_len));
+    } catch (...) {
+        write_error(error, error_len, "root derivation failed");
+        return GLYPH_SCORER_ERR_INTERNAL;
+    }
+    return GLYPH_SCORER_OK;
+}
+
+extern "C" int32_t glyph_scorer_moves(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_error, uint32_t* out_shift, uint8_t* out_ann, size_t out_ann_len,
+    char* error, size_t error_len) {
+    if (out_error) *out_error = 0;
+    if (out_shift) *out_shift = 0;
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (targets == nullptr || parent_ann == nullptr || slots == nullptr ||
+        targets_neurons == nullptr || out_error == nullptr || out_shift == nullptr ||
+        out_ann == nullptr) {
+        write_error(error, error_len, "move arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (shift_limit > GLYPH_SCORER_SHIFT_CAP || parent_shift > shift_limit) {
+        write_error(error, error_len, "parent shift exceeds the task shift_limit");
+        return GLYPH_SCORER_ERR_PARENT_SHIFT;
+    }
+    if (targets_len != GLYPH_SCORER_WINDOW_WIDTH + shift_limit) {
+        write_error(error, error_len, "targets must be exactly windowWidth + shift_limit bytes");
+        return GLYPH_SCORER_ERR_TASK;
+    }
+    for (size_t i = 0; i < targets_len; ++i) {
+        if (targets[i] > 2) {
+            write_error(error, error_len, "targets contains a byte above 2");
+            return GLYPH_SCORER_ERR_TASK;
+        }
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES ||
+        out_ann_len != GLYPH_SCORER_ANN_BYTES) {
+        write_error(error, error_len, "ANN buffers must be 34816 bytes");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (count == 0 || count > 1024) {
+        write_error(error, error_len, "move count must be 1..1024");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    glyph::scorer::Ann parent;
+    const auto ann_error = glyph::scorer::decode_ann(
+        std::span<const std::uint8_t>(parent_ann, parent_ann_len), parent);
+    if (ann_error != glyph::scorer::AnnError::None) {
+        write_error(error, error_len, glyph::scorer::ann_error_message(ann_error));
+        return GLYPH_SCORER_ERR_ANN;
+    }
+
+    std::vector<glyph::scorer::Move> moves;
+    moves.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (slots[i] >= glyph::scorer::kPopulation * glyph::scorer::kNeighborsPerNeuron ||
+            targets_neurons[i] >= glyph::scorer::kPopulation) {
+            write_error(error, error_len, "move slot or target is out of range");
+            return GLYPH_SCORER_ERR_ARGUMENT;
+        }
+        moves.push_back(glyph::scorer::Move{slots[i], targets_neurons[i]});
+    }
+
+    glyph::scorer::MoveResult result;
+    if (!glyph::scorer::rate_moves(
+            *context, std::span<const std::uint8_t>(targets, targets_len), shift_limit,
+            parent, parent_shift, moves, result)) {
+        write_error(error, error_len, "moves could not be rated (tick limit)");
+        return GLYPH_SCORER_ERR_WALK_TIMEOUT;
+    }
+    glyph::scorer::encode_ann(result.ann, std::span<std::uint8_t>(out_ann, out_ann_len));
+    *out_error = result.rating.error;
+    *out_shift = result.rating.shift;
+    return GLYPH_SCORER_OK;
+}
+
+extern "C" int32_t glyph_scorer_changes(
+    const uint8_t* public_key, const uint8_t* nonce, const uint8_t* anchor_digest,
+    uint32_t max_mutations, uint32_t steps, uint32_t* out_slots,
+    uint32_t* out_targets, size_t capacity, size_t* out_count,
+    uint32_t* out_changes_per_step, char* error, size_t error_len) {
+    if (out_count) *out_count = 0;
+    if (out_changes_per_step) *out_changes_per_step = 0;
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (public_key == nullptr || nonce == nullptr || anchor_digest == nullptr ||
+        out_slots == nullptr || out_targets == nullptr || out_count == nullptr ||
+        out_changes_per_step == nullptr) {
+        write_error(error, error_len, "change arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (steps == 0 || steps > glyph::scorer::kNumberOfMutations) {
+        write_error(error, error_len, "steps must be 1..1000");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    glyph::scorer::NonceInfo info{};
+    if (glyph::scorer::validate_nonce(nonce, 32, glyph::scorer::NonceMode::Ant,
+                                      max_mutations, &info) !=
+        glyph::scorer::NonceError::None) {
+        write_error(error, error_len, "nonce is not a canonical ant nonce");
+        return GLYPH_SCORER_ERR_NONCE;
+    }
+    const size_t needed = static_cast<size_t>(steps) * info.changes_per_step;
+    if (capacity < needed) {
+        write_error(error, error_len, "capacity is smaller than steps * changes_per_step");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+
+    std::array<std::uint8_t, 32> key{};
+    std::array<std::uint8_t, 32> candidate{};
+    std::array<std::uint8_t, 32> anchor{};
+    std::memcpy(key.data(), public_key, key.size());
+    std::memcpy(candidate.data(), nonce, candidate.size());
+    std::memcpy(anchor.data(), anchor_digest, anchor.size());
+
+    glyph::scorer::Changes changes;
+    if (!glyph::scorer::decode_changes(*context, key, candidate, anchor, max_mutations,
+                                       steps, changes)) {
+        write_error(error, error_len, "wiring changes could not be decoded");
+        return GLYPH_SCORER_ERR_INTERNAL;
+    }
+    for (size_t i = 0; i < changes.changes.size(); ++i) {
+        out_slots[i] = changes.changes[i].slot;
+        out_targets[i] = changes.changes[i].target;
+    }
+    *out_count = changes.changes.size();
+    *out_changes_per_step = changes.changes_per_step;
+    return GLYPH_SCORER_OK;
+}
+
+extern "C" int32_t glyph_scorer_cprobe(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_errors, uint32_t* out_shifts, char* error, size_t error_len) {
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (targets == nullptr || parent_ann == nullptr || slots == nullptr ||
+        targets_neurons == nullptr || out_errors == nullptr || out_shifts == nullptr) {
+        write_error(error, error_len, "cprobe arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (count == 0 || count > 4096) {
+        write_error(error, error_len, "cprobe count must be 1..4096");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (shift_limit > GLYPH_SCORER_SHIFT_CAP || parent_shift > shift_limit) {
+        write_error(error, error_len, "parent shift exceeds the task shift_limit");
+        return GLYPH_SCORER_ERR_PARENT_SHIFT;
+    }
+    if (targets_len != GLYPH_SCORER_WINDOW_WIDTH + shift_limit) {
+        write_error(error, error_len, "targets must be exactly windowWidth + shift_limit bytes");
+        return GLYPH_SCORER_ERR_TASK;
+    }
+    for (size_t i = 0; i < targets_len; ++i) {
+        if (targets[i] > 2) {
+            write_error(error, error_len, "targets contains a byte above 2");
+            return GLYPH_SCORER_ERR_TASK;
+        }
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES) {
+        write_error(error, error_len, "parent ANN must be 34816 bytes");
+        return GLYPH_SCORER_ERR_ANN;
+    }
+    glyph::scorer::Ann parent;
+    const auto ann_error = glyph::scorer::decode_ann(
+        std::span<const std::uint8_t>(parent_ann, parent_ann_len), parent);
+    if (ann_error != glyph::scorer::AnnError::None) {
+        write_error(error, error_len, glyph::scorer::ann_error_message(ann_error));
+        return GLYPH_SCORER_ERR_ANN;
+    }
+
+    std::vector<glyph::scorer::Move> moves;
+    moves.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        out_errors[i] = 0;
+        out_shifts[i] = 0;
+        if (slots[i] >= glyph::scorer::kPopulation * glyph::scorer::kNeighborsPerNeuron ||
+            targets_neurons[i] >= glyph::scorer::kPopulation) {
+            write_error(error, error_len, "probe slot or target is out of range");
+            return GLYPH_SCORER_ERR_ARGUMENT;
+        }
+        moves.push_back(glyph::scorer::Move{slots[i], targets_neurons[i]});
+    }
+
+    const glyph::scorer::ProbeStatus status = glyph::scorer::cprobe_rewires(
+        *context, std::span<const std::uint8_t>(targets, targets_len), shift_limit,
+        parent, parent_shift, moves,
+        std::span<std::uint32_t>(out_errors, count),
+        std::span<std::uint32_t>(out_shifts, count));
+    switch (status) {
+        case glyph::scorer::ProbeStatus::Ok:
+            return GLYPH_SCORER_OK;
+        case glyph::scorer::ProbeStatus::Coupled:
+            write_error(error, error_len,
+                        "output is in the control closure; use glyph_scorer_probe");
+            return GLYPH_SCORER_ERR_COUPLED;
+        case glyph::scorer::ProbeStatus::InvalidInput:
+            write_error(error, error_len, "cprobe inputs are invalid");
+            return GLYPH_SCORER_ERR_ARGUMENT;
+        case glyph::scorer::ProbeStatus::Internal:
+            write_error(error, error_len, "cprobe failed");
+            return GLYPH_SCORER_ERR_INTERNAL;
+    }
+    return GLYPH_SCORER_ERR_INTERNAL;
+}
+
+extern "C" int32_t glyph_scorer_craft(
+    const uint8_t* public_key, const uint8_t* anchor_tick_digest,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t changes_per_step,
+    uint32_t mutation_budget, const char* spec, size_t spec_len, uint64_t salt,
+    uint32_t want, uint64_t max_tries, uint32_t threads, uint32_t deadline_ms,
+    uint64_t* out_counters, uint32_t* out_ks, size_t capacity, size_t* out_count,
+    uint64_t* out_tries, char* error, size_t error_len) {
+    if (out_count) *out_count = 0;
+    if (out_tries) *out_tries = 0;
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (public_key == nullptr || anchor_tick_digest == nullptr || parent_ann == nullptr ||
+        spec == nullptr || out_counters == nullptr || out_ks == nullptr ||
+        out_count == nullptr || out_tries == nullptr) {
+        write_error(error, error_len, "craft arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (changes_per_step < 1 || changes_per_step > 10) {
+        write_error(error, error_len, "changes_per_step must be 1..10");
+        return GLYPH_SCORER_ERR_NONCE;
+    }
+    if (mutation_budget > GLYPH_SCORER_MAX_MUTATIONS) {
+        write_error(error, error_len, "mutation_budget must be 0..255");
+        return GLYPH_SCORER_ERR_NONCE;
+    }
+    if (want == 0 || want > 256 || capacity < want) {
+        write_error(error, error_len, "want must be 1..256 and fit the hit capacity");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (spec_len == 0) {
+        write_error(error, error_len, "spec is empty");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES) {
+        write_error(error, error_len, "parent ANN must be 34816 bytes");
+        return GLYPH_SCORER_ERR_ANN;
+    }
+    glyph::scorer::Ann parent;
+    const auto ann_error = glyph::scorer::decode_ann(
+        std::span<const std::uint8_t>(parent_ann, parent_ann_len), parent);
+    if (ann_error != glyph::scorer::AnnError::None) {
+        write_error(error, error_len, glyph::scorer::ann_error_message(ann_error));
+        return GLYPH_SCORER_ERR_ANN;
+    }
+
+    std::array<std::uint8_t, 32> key{};
+    std::array<std::uint8_t, 32> anchor{};
+    std::memcpy(key.data(), public_key, key.size());
+    std::memcpy(anchor.data(), anchor_tick_digest, anchor.size());
+
+    glyph::scorer::CraftRequest request;
+    request.changes_per_step = changes_per_step;
+    request.mutation_budget = mutation_budget;
+    request.spec.assign(spec, spec_len);
+    request.salt = salt;
+    request.want = want;
+    request.max_tries = max_tries;
+    request.threads = threads;
+    if (deadline_ms != 0) request.deadline = glyph::scorer::Deadline::after_ms(deadline_ms);
+
+    const glyph::scorer::CraftResult result =
+        glyph::scorer::craft_nonce(*context, key, anchor, parent, request);
+    *out_tries = result.tries;
+    if (!result.ok) {
+        write_error(error, error_len,
+                    result.error.empty() ? "craft failed" : result.error.c_str());
+        return result.deadline_hit ? GLYPH_SCORER_ERR_DEADLINE
+                                   : GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    const size_t written = std::min(capacity, result.hits.size());
+    for (size_t i = 0; i < written; ++i) {
+        out_counters[i] = result.hits[i].counter;
+        out_ks[i] = result.hits[i].k;
+    }
+    *out_count = written;
     return GLYPH_SCORER_OK;
 }

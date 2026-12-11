@@ -89,6 +89,9 @@ GLYPH_SCORER_API int32_t glyph_scorer_clears_floor(uint32_t score, uint32_t shif
 #define GLYPH_SCORER_ERR_INTERNAL (-11)
 #define GLYPH_SCORER_ERR_BUSY (-12)
 #define GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE (-13)
+/* The output neuron is inside the control closure, so the readout-only probe
+ * does not apply; use glyph_scorer_probe for those networks. */
+#define GLYPH_SCORER_ERR_COUPLED (-14)
 
 /* Execution backends for capability/selection. A single walk runs on one
  * backend; CPU+GPU scheduling across walks belongs to the caller. */
@@ -267,6 +270,72 @@ GLYPH_SCORER_API int32_t glyph_scorer_probe(
 GLYPH_SCORER_API int32_t glyph_scorer_derive_root(
     const glyph_scorer_context* context, const uint8_t* public_key,
     uint8_t* out_ann, size_t out_ann_len, char* error, size_t error_len);
+
+/* Active-context variant of glyph_scorer_derive_root. */
+GLYPH_SCORER_API int32_t glyph_scorer_derive_root_active(
+    const uint8_t* public_key, uint8_t* out_ann, size_t out_ann_len, char* error,
+    size_t error_len);
+
+/*
+ * Applies explicit wiring moves to the parent ANN and rates the child at
+ * parent_shift with the CPU reference engine (the same walk that scores
+ * shares, stopped by advanceShift instead of a nonce walk).
+ *
+ * slots[i] is a neighbor slot in 0..3071 (neuron * 3 + k); targets_neurons[i]
+ * is the new source in 0..1023. count is 1..1024. out_ann is the rewired child
+ * in canonical layout (exactly 34816 bytes) and may alias parent_ann.
+ */
+GLYPH_SCORER_API int32_t glyph_scorer_moves(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_error, uint32_t* out_shift, uint8_t* out_ann, size_t out_ann_len,
+    char* error, size_t error_len);
+
+/*
+ * Decodes the wiring changes a canonical ant nonce proposes for the first
+ * `steps` mutation steps: slot = seed % 3072, target = (seed / 3072) % 1024.
+ * Out slots/targets hold steps * L entries in walk order; capacity must be at
+ * least that. out_changes_per_step receives L.
+ */
+GLYPH_SCORER_API int32_t glyph_scorer_changes(
+    const uint8_t* public_key, const uint8_t* nonce, const uint8_t* anchor_digest,
+    uint32_t max_mutations, uint32_t steps, uint32_t* out_slots,
+    uint32_t* out_targets, size_t capacity, size_t* out_count,
+    uint32_t* out_changes_per_step, char* error, size_t error_len);
+
+/*
+ * Readout-only single-rewire probe against a cached control trajectory. Exact
+ * for slots on neurons outside the control closure. Out errors/shifts must
+ * hold `count` entries. A core-slot candidate is not simulated and receives
+ * 0xFFFFFFFF in out_errors. Returns GLYPH_SCORER_ERR_COUPLED when the output
+ * is inside the control closure; glyph_scorer_probe is the exact fallback.
+ *
+ * count is 1..4096.
+ */
+GLYPH_SCORER_API int32_t glyph_scorer_cprobe(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint32_t* slots, const uint32_t* targets_neurons, size_t count,
+    uint32_t* out_errors, uint32_t* out_shifts, char* error, size_t error_len);
+
+/*
+ * Searches nonces whose walk hash stream carries the wiring changes named by
+ * `spec` (qscore grammar: "at:S:s:t,s:t", "cut:S:s,s", "seq:W:Kmax:s:t,s:t";
+ * seq requires changes_per_step == 1). Uses the active context's pool.
+ *
+ * Hits are written in discovery order: out_counters[i], out_ks[i].
+ * out_count receives min(want, capacity) written hits; out_tries the nonces
+ * tried. GLYPH_SCORER_ERR_DEADLINE means the walk hit its deadline with a
+ * partial result.
+ */
+GLYPH_SCORER_API int32_t glyph_scorer_craft(
+    const uint8_t* public_key, const uint8_t* anchor_tick_digest,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t changes_per_step,
+    uint32_t mutation_budget, const char* spec, size_t spec_len, uint64_t salt,
+    uint32_t want, uint64_t max_tries, uint32_t threads, uint32_t deadline_ms,
+    uint64_t* out_counters, uint32_t* out_ks, size_t capacity, size_t* out_count,
+    uint64_t* out_tries, char* error, size_t error_len);
 
 /* Validates a canonical ANN. Returns 0 or GLYPH_SCORER_ERR_ANN. */
 GLYPH_SCORER_API int32_t glyph_scorer_validate_ann(const uint8_t* ann, size_t ann_len,

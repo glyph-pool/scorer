@@ -266,6 +266,27 @@ checks the deadline before and after the core call; a completed walk is never al
 deadline. If a deployment needs mid-walk interruption, only the scalar path provides it
 today; the core path's measured walk is sub-second on AVX-512.
 
+### Craft search determinism
+
+The nonce search behind `craft_nonce` (qscore's `craft`) is deterministic in its inputs:
+public key, anchor digest, parent ANN, salt, `L`, `K`, the spec, the 40-bit counter
+window, and the try budget. The counter window is the one thing the reference scorer
+randomises per call so repeated calls return fresh hits; `CraftRequest::counter_start`
+pins it. With `counter_start` set and `threads == 1`, the hits (counter and `K`), their
+order, and the reported `tries` are a pure function of those inputs; the fixed vectors in
+`tests/test_craft.cpp` are qscore's own output for pinned windows. With several threads
+the same counter sequence is scanned but hits race, so their composition and `tries` can
+vary between runs. A deadline aborts cooperatively (`deadline_hit`, `deadline_exceeded`)
+and never changes a search that completes within budget.
+
+Build and run the vectors with:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGLYPH_SCORER_BUILD_TESTS=ON
+cmake --build build -j
+./build/glyph-scorer-tests
+```
+
 ## License notice
 
 The scoring algorithm and vendored kernels derive from `qubic/core`, which is not licensed

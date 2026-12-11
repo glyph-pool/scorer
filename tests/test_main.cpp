@@ -1087,7 +1087,7 @@ void test_http_contract() {
         CHECK_EQ(response.status, 200);
         const std::string body(response.body.begin(), response.body.end());
         CHECK(body.find("\"status\":\"ok\"") != std::string::npos);
-        CHECK(body.find("0.1.0") != std::string::npos);
+        CHECK(body.find("\"scorer_version\":\"") != std::string::npos);
     }
     {
         const auto response = service.handle_request("GET", "/readyz", {}, {});
@@ -1371,6 +1371,9 @@ void test_c_abi_basics() {
 
 }  // namespace
 
+int test_craft_vectors(const glyph::scorer::Context& context);
+int test_neuron_endpoints(const glyph::scorer::Context& context);
+
 int main() {
     test_sha256();
     test_k12();
@@ -1389,6 +1392,8 @@ int main() {
     test_production_scalar_equivalence();
     test_http_contract();
     test_c_abi_basics();
+    g_failures += test_craft_vectors(*shared_context());
+    g_failures += test_neuron_endpoints(*shared_context());
 
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

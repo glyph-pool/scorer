@@ -214,6 +214,137 @@ Response:
 This endpoint is a pure predicate; it never derives a random pool and never touches task
 state. It is safe to call before a solution is built.
 
+## Neuron operation endpoints
+
+These read-only (except `craft`) endpoints expose the engine primitives the pool's
+decoupling planner, crafter, and root-cutter need. They share one MessagePack envelope and
+do not touch `/v1/score`, whose request and result semantics are unchanged. Every request
+is one MessagePack map with `Content-Type: application/x-msgpack`; every response is one
+map with `status` and, on failure, an `error` map of `code` and `message`.
+
+Common request fields:
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `schema` | uint = 1 | yes | Protocol version |
+| `request_id` | string, 1..64 bytes | yes | Client label, echoed verbatim |
+| `mining_seed` | bin(32) | yes | Selects the random-pool context, as in `/v1/score` |
+| `deadline_ms` | uint32, 1..30000 | no | Remaining wall-clock budget |
+
+Field-level validation failures are well-formed 200 responses with a stable `status`
+equal to the error code (`invalid_ann`, `invalid_task`, `invalid_nonce`,
+`invalid_parent_shift`, `invalid_move`, `coupled`, `too_many_candidates`, `walk_timeout`).
+Envelope failures are 400 `invalid_request`; a context that is still deriving is 503
+`not_ready` with `Retry-After: 1`; a deadline is 504 `deadline_exceeded`.
+
+### POST /v1/ann-shape
+
+Structure of a canonical ANN under the seed's context.
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `ann` | bin(34816) | yes | Canonical ANN |
+
+Response (`status` = `shaped`): `control` and `output` (uint32 neuron indices), `core`
+(control's backward-closure size), `cone` (output closure outside the core), `readers`
+(core links that read the output), `coupled` (bool, output inside the control closure),
+`free` (uint32, `1024 - core - cone`).
+
+### POST /v1/probe and POST /v1/cprobe
+
+Exact single-rewire ratings, and readout-only ratings for decoupled networks.
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `shift_limit` | uint32, 0..168 | yes | Task shift limit |
+| `targets` | bin(8760 + shift_limit) | yes | Target trits, values 0..2 |
+| `parent` | map | yes | `ann`: bin(34816), `shift`: uint32 in 0..168 and <= `shift_limit` |
+| `moves` | array of `{slot,target}` | one of | Neighbor slot 0..3071 and source neuron 0..1023; 1..64 items for `probe`, 1..4096 for `cprobe` |
+| `cone` | bool | one of | Evaluate every single rewire of the output's readout cone |
+
+Exactly one of `moves` or `cone` must be present. `probe` walks every candidate with the
+exact CPU reference engine and caps at 64 candidates, because each candidate is a full
+replay. `cprobe` replays only the readout cone against a cached control trajectory (exact
+for slots outside the control closure) and caps at 4096 candidates; a candidate on a
+control-closure neuron is not simulated and reports `error = 0xFFFFFFFF`, so callers fall
+back to `probe` for it. Both caps apply to `moves` items and to the candidates expanded by
+`cone: true`.
+
+Response (`status` = `probed`): `results`, an array of `{slot, target, error, shift}` in
+request order. The readout cone is enumerated with `cone: true`; when the output is
+coupled, `cprobe` returns `coupled`.
+
+### POST /v1/moves
+
+Applies an explicit rewire list and rates the child at the parent shift.
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `shift_limit` | uint32, 0..168 | yes | Task shift limit |
+| `targets` | bin(8760 + shift_limit) | yes | Target trits |
+| `parent` | map | yes | `ann` and `shift` as above |
+| `moves` | array of `{slot,target}` | yes | 1..1024 rewires |
+
+Response (`status` = `rated`): `error`, `shift`, `ranking_key`, and `ann` (bin(34816),
+the rewired child). A walk that cannot be rated returns `walk_timeout`.
+
+### POST /v1/derive-root
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `public_key` | bin(32) | yes | Identity public key |
+
+Response (`status` = `derived`): `ann` (bin(34816)), `control`, `output`. This is the same
+root `glyph_scorer_derive_root` returns for a context handle.
+
+### POST /v1/changes
+
+Decodes the wiring changes a canonical ant nonce proposes.
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `public_key` | bin(32) | yes | Walk public key |
+| `nonce` | bin(32) | yes | Canonical ant nonce; `L` is its low nibble |
+| `anchor_tick_digest` | bin(32) | yes | Mutation-seed anchor |
+| `max_mutations` | uint32, 0..255 | no | Nonce budget bound, default 255 |
+| `steps` | uint32, 1..1000 | yes | Mutation steps to decode |
+
+Response (`status` = `decoded`): `changes_per_step` (`L`), `steps`, and `changes`, an
+array of `{step, index, slot, target}` in walk order (`steps * L` entries).
+
+### POST /v1/craft
+
+Searches nonces whose walk hash stream carries the wiring changes named by `spec`.
+The walk itself is core's; this only matches the stream, as qscore's `craft` does.
+
+| Request field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `public_key` | bin(32) | yes | Walk public key |
+| `anchor_tick_digest` | bin(32) | yes | Mutation-seed anchor |
+| `ann` | bin(34816) | yes | Parent ANN (resolves each slot's current source) |
+| `shift` | uint32, 0..168 | no | Accepted and ignored; craft does not rate |
+| `l` | uint32, 1..10 | yes | Changes per step |
+| `k` | uint32, 0..255 | yes | Mutation budget |
+| `spec` | string, 1..1024 bytes | yes | `at:S:s:t,s:t`, `cut:S:s,s`, or `seq:W:Kmax:s:t,s:t` (`seq` requires `l` = 1) |
+| `salt` | uint64 | no | Counter salt, default 0 |
+| `want` | uint32, 1..256 | yes | Hits requested |
+| `max_tries` | uint64 | no | Try budget; 0 or absent means unlimited |
+| `threads` | uint32, 0..256 | no | Search threads; 0 means the server default |
+
+Response (`status` = `crafted`): `hits`, an array of `{counter, k}` in discovery order, and
+`tries`, the nonces tried. A run that hits its deadline returns 504
+`deadline_exceeded` with the partial `hits` and `tries`. An unparsable `spec` is 400
+`invalid_request`.
+
+### C ABI additions
+
+The same operations are exported from the shared library: `glyph_scorer_ann_shape`
+(existing), `glyph_scorer_probe` (existing), `glyph_scorer_cprobe`, `glyph_scorer_moves`,
+`glyph_scorer_changes`, `glyph_scorer_derive_root` and `glyph_scorer_derive_root_active`,
+and `glyph_scorer_craft`. They use the active context from `glyph_scorer_init`; the
+context-free inputs and error codes are documented in the header. `glyph_scorer_cprobe`
+returns `GLYPH_SCORER_ERR_COUPLED` when the output is inside the control closure.
+
 ## GET /healthz
 
 Liveness. Returns 200 with JSON when the process is running and its HTTP loop is serving:

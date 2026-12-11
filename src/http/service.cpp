@@ -14,7 +14,9 @@
 #include <unordered_set>
 
 #include "glyph/scorer/backend.hpp"
+#include "glyph/scorer/craft.hpp"
 #include "glyph/scorer/glyph_scorer.h"
+#include "glyph/scorer/neuron.hpp"
 #include "glyph/scorer/nonce.hpp"
 #include "glyph/scorer/scorer.hpp"
 #include "glyph/scorer/version.hpp"
@@ -163,6 +165,331 @@ void append_metrics_label(std::string& out, std::string_view name,
     out += "=\"";
     out += json_escape(value);
     out += "\"";
+}
+
+bool read_uint64(const msgpack::Value* value, std::uint64_t& out) noexcept {
+    if (value == nullptr || value->type != msgpack::Type::UInt) return false;
+    out = value->uint_value;
+    return true;
+}
+
+// Shared envelope for the neuron operation endpoints: schema 1 plus a
+// non-empty request_id. The task-descriptor envelope is separate because it
+// carries the hash-sensitive task map.
+bool parse_operation_envelope(const msgpack::Value& root, std::string& request_id,
+                              std::string& code, std::string& message) {
+    if (root.type != msgpack::Type::Map) {
+        set_error(code, message, "invalid_request", "request must be a map");
+        return false;
+    }
+    bool duplicate = false;
+    const msgpack::Value* schema = find_unique(root, "schema", duplicate);
+    std::uint32_t schema_value = 0;
+    if (duplicate || !read_uint32(schema, schema_value) ||
+        schema_value != kProtocolSchema) {
+        set_error(code, message, "invalid_request", "schema must be 1");
+        return false;
+    }
+    const msgpack::Value* id = find_unique(root, "request_id", duplicate);
+    if (duplicate || id == nullptr || id->type != msgpack::Type::Str ||
+        id->str.empty() || id->str.size() > kMaxRequestIdBytes) {
+        set_error(code, message, "invalid_request", "request_id must be 1..64 bytes");
+        return false;
+    }
+    request_id = std::string(id->str);
+    return true;
+}
+
+bool parse_seed_field(const msgpack::Value& root,
+                      std::array<std::uint8_t, 32>& seed, std::string& code,
+                      std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, "mining_seed", duplicate);
+    if (duplicate || !read_bin32(value, seed)) {
+        set_error(code, message, "invalid_request", "mining_seed must be bin(32)");
+        return false;
+    }
+    return true;
+}
+
+bool parse_ann_field(const msgpack::Value& root, const char* key, Ann& ann,
+                     std::string& code, std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    if (duplicate || value == nullptr || value->type != msgpack::Type::Bin) {
+        set_error(code, message, "invalid_ann", "ann must be bin");
+        return false;
+    }
+    const AnnError ann_error = decode_ann(value->bin, ann);
+    if (ann_error != AnnError::None) {
+        code = "invalid_ann";
+        message = ann_error_message(ann_error);
+        return false;
+    }
+    return true;
+}
+
+bool parse_targets_field(const msgpack::Value& root, std::uint32_t shift_limit,
+                         std::span<const std::uint8_t>& out, std::string& code,
+                         std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* targets = find_unique(root, "targets", duplicate);
+    if (duplicate || targets == nullptr || targets->type != msgpack::Type::Bin ||
+        targets->bin.size() != kWindowWidth + shift_limit) {
+        set_error(code, message, "invalid_task",
+                  "targets must be bin(8760 + shift_limit)");
+        return false;
+    }
+    for (std::uint8_t value : targets->bin) {
+        if (value > 2) {
+            set_error(code, message, "invalid_task", "targets contains a byte above 2");
+            return false;
+        }
+    }
+    out = targets->bin;
+    return true;
+}
+
+bool parse_uint32_field(const msgpack::Value& root, const char* key, std::uint32_t max,
+                        std::uint32_t& out, std::string& code, std::string& message,
+                        const char* code_name, const char* text) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    if (duplicate || !read_uint32(value, out) || out > max) {
+        set_error(code, message, code_name, text);
+        return false;
+    }
+    return true;
+}
+
+void encode_operation_error(std::vector<std::uint8_t>& out, std::string_view request_id,
+                            std::string_view status, std::string_view code,
+                            std::string_view message) {
+    msgpack::Writer writer(out);
+    writer.map_header(4);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str(status);
+    writer.str("error");
+    writer.map_header(2);
+    writer.str("code");
+    writer.str(code);
+    writer.str("message");
+    writer.str(message);
+}
+
+// Sets the HTTP status for a field-level verdict: validation failures are
+// well-formed 200 responses, exactly like /v1/score.
+int operation_status_for(std::string_view code) {
+    if (code == "invalid_request") return 400;
+    if (code == "not_ready") return 503;
+    if (code == "deadline_exceeded") return 504;
+    if (code == "internal") return 500;
+    return 200;
+}
+
+bool parse_bin32_field(const msgpack::Value& root, const char* key,
+                       std::array<std::uint8_t, 32>& out, std::string& code,
+                       std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    if (duplicate || !read_bin32(value, out)) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" must be bin(32)").c_str());
+        return false;
+    }
+    return true;
+}
+
+bool parse_deadline_field(const msgpack::Value& root, std::uint32_t& out,
+                          std::string& code, std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, "deadline_ms", duplicate);
+    out = 0;
+    if (duplicate) {
+        set_error(code, message, "invalid_request", "duplicate deadline_ms");
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) return true;
+    if (!read_uint32(value, out) || out == 0 || out > 30000) {
+        set_error(code, message, "invalid_request", "deadline_ms must be 1..30000");
+        return false;
+    }
+    return true;
+}
+
+bool parse_optional_bool(const msgpack::Value& root, const char* key, bool& out,
+                         std::string& code, std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    out = false;
+    if (duplicate) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" is duplicated").c_str());
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) return true;
+    if (value->type != msgpack::Type::Bool) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" must be a bool").c_str());
+        return false;
+    }
+    out = value->boolean;
+    return true;
+}
+
+// Parses an optional explicit move list (array of {slot,target} maps).
+// `present` tells the caller whether the key carried a list.
+bool parse_moves_field(const msgpack::Value& root, std::size_t max_count,
+                       std::vector<Move>& moves, bool& present, std::string& code,
+                       std::string& message) {
+    present = false;
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, "moves", duplicate);
+    if (duplicate) {
+        set_error(code, message, "invalid_request", "duplicate moves");
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) return true;
+    present = true;
+    if (value->type != msgpack::Type::Array || value->array.empty() ||
+        value->array.size() > max_count) {
+        set_error(code, message, "invalid_request",
+                  "moves must be an array of 1..max_count items");
+        return false;
+    }
+    moves.reserve(value->array.size());
+    for (const msgpack::Value& entry : value->array) {
+        if (entry.type != msgpack::Type::Map) {
+            set_error(code, message, "invalid_request", "each move must be a map");
+            return false;
+        }
+        std::uint32_t slot = 0;
+        std::uint32_t target = 0;
+        bool dup = false;
+        const msgpack::Value* slot_value = find_unique(entry, "slot", dup);
+        if (dup || !read_uint32(slot_value, slot)) {
+            set_error(code, message, "invalid_request", "move.slot must be uint32");
+            return false;
+        }
+        dup = false;
+        const msgpack::Value* target_value = find_unique(entry, "target", dup);
+        if (dup || !read_uint32(target_value, target)) {
+            set_error(code, message, "invalid_request", "move.target must be uint32");
+            return false;
+        }
+        if (slot >= kPopulation * kNeighborsPerNeuron || target >= kPopulation) {
+            set_error(code, message, "invalid_move",
+                      "move slot must be 0..3071 and target 0..1023");
+            return false;
+        }
+        moves.push_back(Move{slot, target});
+    }
+    return true;
+}
+
+bool enumerate_cone_moves(const Context& context, const Ann& parent,
+                          std::size_t max_candidates, std::vector<Move>& moves,
+                          std::string& code, std::string& message) {
+    const std::vector<std::uint32_t> slots = readout_cone_slots(context, parent);
+    if (slots.empty()) {
+        set_error(code, message, "coupled",
+                  "output is in the control closure; no readout cone");
+        return false;
+    }
+    const std::size_t total = slots.size() * (kPopulation - 1);
+    if (total > max_candidates) {
+        set_error(code, message, "too_many_candidates",
+                  "readout cone exceeds the candidate cap; pass explicit moves");
+        return false;
+    }
+    moves.reserve(total);
+    for (std::uint32_t slot : slots) {
+        const std::uint32_t current = parent.neighbor[slot];
+        for (std::uint32_t target = 0; target < kPopulation; ++target) {
+            if (target == current) continue;
+            moves.push_back(Move{slot, target});
+        }
+    }
+    return true;
+}
+
+bool parse_optional_uint32(const msgpack::Value& root, const char* key,
+                           std::uint32_t max, std::uint32_t& out, std::string& code,
+                           std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    if (duplicate) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" is duplicated").c_str());
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) return true;
+    if (!read_uint32(value, out) || out > max) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" is out of range").c_str());
+        return false;
+    }
+    return true;
+}
+
+bool parse_optional_uint64(const msgpack::Value& root, const char* key,
+                           std::uint64_t& out, bool required, std::string& code,
+                           std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, key, duplicate);
+    if (duplicate) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" is duplicated").c_str());
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) {
+        if (required) {
+            set_error(code, message, "invalid_request",
+                      std::string(key).append(" is required").c_str());
+            return false;
+        }
+        return true;
+    }
+    if (!read_uint64(value, out)) {
+        set_error(code, message, "invalid_request",
+                  std::string(key).append(" must be uint64").c_str());
+        return false;
+    }
+    return true;
+}
+
+bool parse_parent_field(const msgpack::Value& root, Ann& parent,
+                        std::uint32_t& parent_shift, std::string& code,
+                        std::string& message) {
+    bool duplicate = false;
+    const msgpack::Value* parent_value = find_unique(root, "parent", duplicate);
+    if (duplicate || parent_value == nullptr ||
+        parent_value->type != msgpack::Type::Map) {
+        set_error(code, message, "invalid_request", "parent must be a map");
+        return false;
+    }
+    const msgpack::Value* ann = find_unique(*parent_value, "ann", duplicate);
+    if (duplicate || ann == nullptr || ann->type != msgpack::Type::Bin) {
+        set_error(code, message, "invalid_ann", "parent.ann must be bin");
+        return false;
+    }
+    const AnnError ann_error = decode_ann(ann->bin, parent);
+    if (ann_error != AnnError::None) {
+        code = "invalid_ann";
+        message = ann_error_message(ann_error);
+        return false;
+    }
+    const msgpack::Value* shift = find_unique(*parent_value, "shift", duplicate);
+    if (duplicate || !read_uint32(shift, parent_shift) || parent_shift > kShiftCap) {
+        set_error(code, message, "invalid_parent_shift",
+                  "parent.shift must be uint32 in 0..168");
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -476,6 +803,33 @@ HttpResponse ScoreService::handle_request(std::string_view method, std::string_v
             return response;
         }
         response = handle_validate_nonce(body);
+    } else if (method == "POST" &&
+               (path == "/v1/ann-shape" || path == "/v1/probe" ||
+                path == "/v1/cprobe" || path == "/v1/moves" ||
+                path == "/v1/derive-root" || path == "/v1/changes" ||
+                path == "/v1/craft")) {
+        if (content_type.find("application/x-msgpack") == std::string_view::npos) {
+            response.status = 415;
+            response.content_type = "application/json";
+            const std::string text = "{\"status\":\"error\",\"error\":{\"code\":\"unsupported_media_type\"}}";
+            response.body.assign(text.begin(), text.end());
+            return response;
+        }
+        if (path == "/v1/ann-shape") {
+            response = handle_ann_shape(body);
+        } else if (path == "/v1/probe") {
+            response = handle_probe(body);
+        } else if (path == "/v1/cprobe") {
+            response = handle_cprobe(body);
+        } else if (path == "/v1/moves") {
+            response = handle_moves(body);
+        } else if (path == "/v1/derive-root") {
+            response = handle_derive_root(body);
+        } else if (path == "/v1/changes") {
+            response = handle_changes(body);
+        } else {
+            response = handle_craft(body);
+        }
     } else {
         response.status = 404;
         response.content_type = "application/json";
@@ -836,6 +1190,676 @@ HttpResponse ScoreService::handle_validate_nonce(std::span<const std::uint8_t> b
     } else {
         writer.str("reason");
         writer.str(nonce_error_message(nonce_error));
+    }
+    response.status = 200;
+    return response;
+}
+
+
+HttpResponse ScoreService::handle_ann_shape(std::span<const std::uint8_t> body) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    Ann ann;
+    std::uint32_t requested_ms = 0;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_ann_field(root, "ann", ann, code, message) ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    const AnnShape shape = ann_shape(*context, ann);
+    msgpack::Writer writer(response.body);
+    writer.map_header(10);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("shaped");
+    writer.str("control");
+    writer.uint(context->control_index());
+    writer.str("output");
+    writer.uint(context->output_index());
+    writer.str("core");
+    writer.uint(shape.core);
+    writer.str("cone");
+    writer.uint(shape.cone);
+    writer.str("readers");
+    writer.uint(shape.readers);
+    writer.str("coupled");
+    writer.boolean(shape.coupled != 0);
+    writer.str("free");
+    writer.uint(shape.free);
+    response.status = 200;
+    return response;
+}
+
+HttpResponse ScoreService::handle_probe(std::span<const std::uint8_t> body) {
+    return handle_probe_impl(body, false);
+}
+
+HttpResponse ScoreService::handle_cprobe(std::span<const std::uint8_t> body) {
+    return handle_probe_impl(body, true);
+}
+
+HttpResponse ScoreService::handle_probe_impl(std::span<const std::uint8_t> body,
+                                             bool readout_only) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    std::uint32_t shift_limit = 0;
+    std::span<const std::uint8_t> targets;
+    Ann parent;
+    std::uint32_t parent_shift = 0;
+    std::vector<Move> moves;
+    bool has_moves = false;
+    bool cone = false;
+    std::uint32_t requested_ms = 0;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_uint32_field(root, "shift_limit", kShiftCap, shift_limit, code, message,
+                            "invalid_task", "shift_limit must be 0..168") ||
+        !parse_targets_field(root, shift_limit, targets, code, message) ||
+        !parse_parent_field(root, parent, parent_shift, code, message) ||
+        !parse_moves_field(root, readout_only ? 4096 : 64, moves, has_moves, code,
+                          message) ||
+        !parse_optional_bool(root, "cone", cone, code, message) ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    if (parent_shift > shift_limit) {
+        code = "invalid_parent_shift";
+        message = "parent.shift exceeds shift_limit";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 200;
+        return response;
+    }
+    if (has_moves == cone) {
+        code = "invalid_request";
+        message = "exactly one of moves or cone is required";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 400;
+        return response;
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    if (cone && !enumerate_cone_moves(*context, parent, readout_only ? 4096 : 64,
+                                      moves, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+
+    std::vector<std::uint32_t> slots(moves.size());
+    std::vector<std::uint32_t> targets_neurons(moves.size());
+    std::vector<std::uint32_t> errors(moves.size(), 0);
+    std::vector<std::uint32_t> shifts(moves.size(), 0);
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+        slots[i] = moves[i].slot;
+        targets_neurons[i] = moves[i].target;
+    }
+
+    if (readout_only) {
+        const ProbeStatus status = cprobe_rewires(
+            *context, targets, shift_limit, parent, parent_shift, moves,
+            std::span<std::uint32_t>(errors), std::span<std::uint32_t>(shifts));
+        if (status == ProbeStatus::Coupled) {
+            code = "coupled";
+            message = "output is in the control closure; use /v1/probe";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 200;
+            return response;
+        }
+        if (status != ProbeStatus::Ok) {
+            code = status == ProbeStatus::InvalidInput ? "invalid_request" : "internal";
+            message = status == ProbeStatus::InvalidInput ? "cprobe inputs are invalid"
+                                                          : "cprobe failed";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = operation_status_for(code);
+            return response;
+        }
+    } else {
+        std::array<std::uint8_t, kAnnBytes> parent_bytes{};
+        encode_ann(parent, parent_bytes);
+        if (!probe_rewires(*context, targets.data(),
+                           static_cast<std::size_t>(targets.size()), shift_limit,
+                           parent_bytes.data(), parent_shift, slots.data(),
+                           targets_neurons.data(), moves.size(), errors.data(),
+                           shifts.data())) {
+            code = "walk_timeout";
+            message = "probe could not rate every rewire";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 200;
+            return response;
+        }
+    }
+
+    msgpack::Writer writer(response.body);
+    writer.map_header(4);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("probed");
+    writer.str("results");
+    writer.array_header(moves.size());
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+        writer.map_header(4);
+        writer.str("slot");
+        writer.uint(slots[i]);
+        writer.str("target");
+        writer.uint(targets_neurons[i]);
+        writer.str("error");
+        writer.uint(errors[i]);
+        writer.str("shift");
+        writer.uint(shifts[i]);
+    }
+    response.status = 200;
+    return response;
+}
+
+HttpResponse ScoreService::handle_moves(std::span<const std::uint8_t> body) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    std::uint32_t shift_limit = 0;
+    std::span<const std::uint8_t> targets;
+    Ann parent;
+    std::uint32_t parent_shift = 0;
+    std::vector<Move> moves;
+    bool has_moves = false;
+    std::uint32_t requested_ms = 0;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_moves_field(root, 1024, moves, has_moves, code, message) ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    if (!has_moves) {
+        code = "invalid_request";
+        message = "moves is required";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 400;
+        return response;
+    }
+    if (!parse_uint32_field(root, "shift_limit", kShiftCap, shift_limit, code, message,
+                            "invalid_task", "shift_limit must be 0..168") ||
+        !parse_targets_field(root, shift_limit, targets, code, message) ||
+        !parse_parent_field(root, parent, parent_shift, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    if (parent_shift > shift_limit) {
+        code = "invalid_parent_shift";
+        message = "parent.shift exceeds shift_limit";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 200;
+        return response;
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    MoveResult result;
+    if (!rate_moves(*context, targets, shift_limit, parent, parent_shift, moves,
+                    result)) {
+        code = "walk_timeout";
+        message = "moves could not be rated (tick limit)";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 200;
+        return response;
+    }
+
+    std::array<std::uint8_t, kAnnBytes> child{};
+    encode_ann(result.ann, child);
+    msgpack::Writer writer(response.body);
+    writer.map_header(7);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("rated");
+    writer.str("error");
+    writer.uint(result.rating.error);
+    writer.str("shift");
+    writer.uint(result.rating.shift);
+    writer.str("ranking_key");
+    writer.uint(result.rating.ranking_key());
+    writer.str("ann");
+    writer.bin(child);
+    response.status = 200;
+    return response;
+}
+
+HttpResponse ScoreService::handle_derive_root(std::span<const std::uint8_t> body) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    std::array<std::uint8_t, 32> public_key{};
+    std::uint32_t requested_ms = 0;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_bin32_field(root, "public_key", public_key, code, message) ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    const Ann ann = derive_root_ann(*context, public_key);
+    std::array<std::uint8_t, kAnnBytes> bytes{};
+    encode_ann(ann, bytes);
+    msgpack::Writer writer(response.body);
+    writer.map_header(6);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("derived");
+    writer.str("ann");
+    writer.bin(bytes);
+    writer.str("control");
+    writer.uint(context->control_index());
+    writer.str("output");
+    writer.uint(context->output_index());
+    response.status = 200;
+    return response;
+}
+
+HttpResponse ScoreService::handle_changes(std::span<const std::uint8_t> body) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    std::array<std::uint8_t, 32> public_key{};
+    std::array<std::uint8_t, 32> nonce{};
+    std::array<std::uint8_t, 32> anchor{};
+    std::uint32_t steps = 0;
+    std::uint32_t requested_ms = 0;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_bin32_field(root, "public_key", public_key, code, message) ||
+        !parse_bin32_field(root, "nonce", nonce, code, message) ||
+        !parse_bin32_field(root, "anchor_tick_digest", anchor, code, message) ||
+        !parse_uint32_field(root, "steps", 1000, steps, code, message,
+                            "invalid_request", "steps must be 1..1000") ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    if (steps == 0) {
+        code = "invalid_request";
+        message = "steps must be 1..1000";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 400;
+        return response;
+    }
+    std::uint32_t max_mutations = 255;
+    {
+        bool duplicate = false;
+        const msgpack::Value* value = find_unique(root, "max_mutations", duplicate);
+        if (duplicate || (value != nullptr && value->type != msgpack::Type::Nil &&
+                          (!read_uint32(value, max_mutations) || max_mutations > 255))) {
+            code = "invalid_request";
+            message = "max_mutations must be 0..255";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 400;
+            return response;
+        }
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    NonceInfo info{};
+    if (validate_nonce(nonce.data(), nonce.size(), NonceMode::Ant, max_mutations,
+                       &info) != NonceError::None) {
+        code = "invalid_nonce";
+        message = "nonce is not a canonical ant nonce";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 200;
+        return response;
+    }
+    Changes changes;
+    if (!decode_changes(*context, public_key, nonce, anchor, max_mutations, steps,
+                        changes)) {
+        code = "internal";
+        message = "wiring changes could not be decoded";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 500;
+        return response;
+    }
+
+    msgpack::Writer writer(response.body);
+    writer.map_header(6);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("decoded");
+    writer.str("changes_per_step");
+    writer.uint(changes.changes_per_step);
+    writer.str("steps");
+    writer.uint(steps);
+    writer.str("changes");
+    writer.array_header(changes.changes.size());
+    for (std::size_t i = 0; i < changes.changes.size(); ++i) {
+        writer.map_header(4);
+        writer.str("step");
+        writer.uint(i / changes.changes_per_step);
+        writer.str("index");
+        writer.uint(i % changes.changes_per_step);
+        writer.str("slot");
+        writer.uint(changes.changes[i].slot);
+        writer.str("target");
+        writer.uint(changes.changes[i].target);
+    }
+    response.status = 200;
+    return response;
+}
+
+HttpResponse ScoreService::handle_craft(std::span<const std::uint8_t> body) {
+    HttpResponse response;
+    response.content_type = "application/x-msgpack";
+    msgpack::Value root;
+    msgpack::ParseError parse_error;
+    if (!msgpack::parse(body, root, parse_error)) {
+        encode_operation_error(response.body, {}, "invalid_request", "invalid_request",
+                               parse_error.message);
+        response.status = 400;
+        return response;
+    }
+    std::string request_id;
+    std::string code;
+    std::string message;
+    std::array<std::uint8_t, 32> seed{};
+    std::array<std::uint8_t, 32> public_key{};
+    std::array<std::uint8_t, 32> anchor{};
+    Ann parent;
+    std::uint32_t changes_per_step = 0;
+    std::uint32_t mutation_budget = 0;
+    std::uint32_t want = 0;
+    std::uint32_t threads = 0;
+    std::uint32_t requested_ms = 0;
+    std::uint64_t salt = 0;
+    std::uint64_t max_tries = 0;
+    std::string spec;
+    if (!parse_operation_envelope(root, request_id, code, message) ||
+        !parse_seed_field(root, seed, code, message) ||
+        !parse_bin32_field(root, "public_key", public_key, code, message) ||
+        !parse_bin32_field(root, "anchor_tick_digest", anchor, code, message) ||
+        !parse_ann_field(root, "ann", parent, code, message) ||
+        !parse_uint32_field(root, "l", 10, changes_per_step, code, message,
+                            "invalid_request", "l must be 1..10") ||
+        !parse_uint32_field(root, "k", 255, mutation_budget, code, message,
+                            "invalid_request", "k must be 0..255") ||
+        !parse_uint32_field(root, "want", 256, want, code, message,
+                            "invalid_request", "want must be 1..256") ||
+        !parse_deadline_field(root, requested_ms, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    if (changes_per_step == 0 || want == 0) {
+        code = "invalid_request";
+        message = "l and want must be at least 1";
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = 400;
+        return response;
+    }
+    if (!parse_optional_uint64(root, "salt", salt, false, code, message) ||
+        !parse_optional_uint64(root, "max_tries", max_tries, false, code, message) ||
+        !parse_optional_uint32(root, "threads", 256, threads, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
+    {
+        bool duplicate = false;
+        const msgpack::Value* spec_value = find_unique(root, "spec", duplicate);
+        if (duplicate || spec_value == nullptr || spec_value->type != msgpack::Type::Str ||
+            spec_value->str.empty() || spec_value->str.size() > 1024) {
+            code = "invalid_request";
+            message = "spec must be a string of 1..1024 bytes";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 400;
+            return response;
+        }
+        spec.assign(spec_value->str);
+    }
+    {
+        bool duplicate = false;
+        const msgpack::Value* shift = find_unique(root, "shift", duplicate);
+        std::uint32_t ignored_shift = 0;
+        if (duplicate ||
+            (shift != nullptr && shift->type != msgpack::Type::Nil &&
+             (!read_uint32(shift, ignored_shift) || ignored_shift > kShiftCap))) {
+            code = "invalid_parent_shift";
+            message = "shift must be uint32 in 0..168";
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 200;
+            return response;
+        }
+    }
+
+    std::uint32_t budget = config_.deadline_ms;
+    if (budget > 30000) budget = 30000;
+    if (requested_ms != 0 && requested_ms < budget) budget = requested_ms;
+    bool busy = false;
+    const auto context =
+        acquire_context(seed, Deadline::after_ms(budget), busy);
+    if (!context) {
+        const std::string_view status = busy ? "not_ready" : "internal";
+        encode_operation_error(response.body, request_id, status, status,
+                               busy ? "random pool derivation is in progress"
+                                    : "random pool unavailable");
+        response.status = busy ? 503 : 500;
+        response.retry_after = busy ? "1" : "";
+        return response;
+    }
+
+    CraftRequest request;
+    request.changes_per_step = changes_per_step;
+    request.mutation_budget = mutation_budget;
+    request.spec = std::move(spec);
+    request.salt = salt;
+    request.want = want;
+    request.max_tries = max_tries;
+    request.threads = threads;
+    request.deadline = Deadline::after_ms(budget);
+
+    const CraftResult result = craft_nonce(*context, public_key, anchor, parent, request);
+
+    msgpack::Writer writer(response.body);
+    if (!result.ok) {
+        if (!result.deadline_hit) {
+            code = "invalid_request";
+            message = result.error.empty() ? "craft failed" : result.error;
+            encode_operation_error(response.body, request_id, code, code, message);
+            response.status = 400;
+            return response;
+        }
+        writer.map_header(5);
+        writer.str("schema");
+        writer.uint(kProtocolSchema);
+        writer.str("request_id");
+        writer.str(request_id);
+        writer.str("status");
+        writer.str("deadline_exceeded");
+        writer.str("tries");
+        writer.uint(result.tries);
+        writer.str("hits");
+        writer.array_header(result.hits.size());
+        for (const CraftHit& hit : result.hits) {
+            writer.map_header(2);
+            writer.str("counter");
+            writer.uint(hit.counter);
+            writer.str("k");
+            writer.uint(hit.k);
+        }
+        response.status = 504;
+        response.retry_after = "1";
+        return response;
+    }
+
+    writer.map_header(5);
+    writer.str("schema");
+    writer.uint(kProtocolSchema);
+    writer.str("request_id");
+    writer.str(request_id);
+    writer.str("status");
+    writer.str("crafted");
+    writer.str("tries");
+    writer.uint(result.tries);
+    writer.str("hits");
+    writer.array_header(result.hits.size());
+    for (const CraftHit& hit : result.hits) {
+        writer.map_header(2);
+        writer.str("counter");
+        writer.uint(hit.counter);
+        writer.str("k");
+        writer.uint(hit.k);
     }
     response.status = 200;
     return response;
