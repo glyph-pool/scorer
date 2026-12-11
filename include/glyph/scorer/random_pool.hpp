@@ -14,7 +14,8 @@ namespace glyph::scorer {
 //   state = mining_seed || zero(168)
 //   for each 200-byte block: KeccakP1600_Permute_12rounds(state); emit state
 // It is ~512 MiB and immutable after construction, so it is safe to share
-// between scoring threads.
+// between scoring threads and, when a cache path is configured, between
+// processes via a read-only file mapping.
 class RandomPool {
   public:
     static constexpr std::size_t kBytes = kRandomPoolBytes;
@@ -29,14 +30,15 @@ class RandomPool {
     RandomPool(const RandomPool&) = delete;
     RandomPool& operator=(const RandomPool&) = delete;
 
-  private:
     explicit RandomPool(const std::uint8_t seed[32]);
+    RandomPool(const std::uint8_t seed[32], std::shared_ptr<const std::uint8_t[]> bytes);
+
+  private:
+
     std::array<std::uint8_t, 32> seed_{};
-    std::unique_ptr<std::uint8_t[]> bytes_;
+    std::shared_ptr<const std::uint8_t[]> bytes_;
 };
 
-// core's random2: expands a 32-byte seed to arbitrary bytes addressed
-// deterministically through the pool. output_size must be a multiple of 64.
 void random2(const std::uint8_t seed[32], const RandomPool& pool, std::uint8_t* out,
              std::size_t output_size) noexcept;
 

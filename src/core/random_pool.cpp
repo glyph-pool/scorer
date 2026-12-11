@@ -2,7 +2,16 @@
 
 #include <bit>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <new>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "glyph/scorer/keccak.hpp"
 
@@ -26,7 +35,8 @@ inline void store_u64(std::uint8_t* p, std::uint64_t v) noexcept {
 
 RandomPool::RandomPool(const std::uint8_t seed[32]) {
     std::memcpy(seed_.data(), seed, seed_.size());
-    bytes_.reset(new std::uint8_t[kBytes]);
+    std::uint8_t* bytes = new std::uint8_t[kBytes];
+    bytes_ = std::shared_ptr<const std::uint8_t[]>(bytes);
 
     std::uint64_t state[25] = {};
     std::memcpy(state, seed, 32);
@@ -34,12 +44,111 @@ RandomPool::RandomPool(const std::uint8_t seed[32]) {
     static_assert(kBytes % 200 == 0);
     for (std::size_t block = 0; block < kBlocks; ++block) {
         keccak_p1600_12(state);
-        std::memcpy(bytes_.get() + block * 200, state, 200);
+        std::memcpy(bytes + block * 200, state, 200);
     }
 }
 
+RandomPool::RandomPool(const std::uint8_t seed[32],
+                       std::shared_ptr<const std::uint8_t[]> bytes)
+    : seed_(), bytes_(std::move(bytes)) {
+    std::memcpy(seed_.data(), seed, seed_.size());
+}
+
+namespace {
+
+std::string seed_hex(const std::uint8_t seed[32]) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (std::size_t i = 0; i < 32; ++i) {
+        out[i * 2] = kHex[seed[i] >> 4];
+        out[i * 2 + 1] = kHex[seed[i] & 0x0f];
+    }
+    return out;
+}
+
+bool write_pool_file(const std::filesystem::path& path, const std::uint8_t* bytes) {
+    const auto temporary = path.string() + "." +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                           ".tmp";
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(RandomPool::kBytes));
+    file.flush();
+    if (!file) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+    file.close();
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    return !error;
+}
+
+std::shared_ptr<const std::uint8_t[]> map_pool_file(const std::filesystem::path& path) {
+#if !defined(_WIN32)
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return {};
+    void* mapping = ::mmap(nullptr, RandomPool::kBytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapping == MAP_FAILED) return {};
+    return std::shared_ptr<const std::uint8_t[]>(
+        static_cast<const std::uint8_t*>(mapping),
+        [](const std::uint8_t* pointer) {
+            ::munmap(const_cast<std::uint8_t*>(pointer), RandomPool::kBytes);
+        });
+#else
+    (void)path;
+    return {};
+#endif
+}
+
+std::shared_ptr<const RandomPool> derive_cached(const std::uint8_t seed[32]) {
+    const char* configured = std::getenv("GLYPH_SCORER_POOL_CACHE");
+    if (configured == nullptr || *configured == '\0') {
+        return std::shared_ptr<const RandomPool>(new RandomPool(seed));
+    }
+    std::filesystem::path directory(configured);
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    const auto path = directory / (seed_hex(seed) + ".pool");
+    if (std::filesystem::file_size(path, error) == RandomPool::kBytes && !error) {
+        if (auto mapped = map_pool_file(path)) {
+            return std::shared_ptr<const RandomPool>(new RandomPool(seed, std::move(mapped)));
+        }
+    }
+
+    const auto lock = path.string() + ".lock";
+    const bool owner = std::filesystem::create_directory(lock, error) && !error;
+    if (!owner) {
+        // Wait for the owning process to finish; never build seven 512 MiB
+        // pools concurrently on a two-core host.
+        for (int attempt = 0; attempt < 1200; ++attempt) {
+            if (std::filesystem::file_size(path, error) == RandomPool::kBytes && !error) {
+                if (auto mapped = map_pool_file(path)) {
+                    return std::shared_ptr<const RandomPool>(
+                        new RandomPool(seed, std::move(mapped)));
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    auto derived = std::shared_ptr<const RandomPool>(new RandomPool(seed));
+    if (owner) {
+        if (!write_pool_file(path, derived->bytes())) {
+            // A cache miss is not fatal; several workers may derive after a
+            // short stall, but correctness is unaffected.
+        }
+        std::filesystem::remove(lock, error);
+    }
+    return derived;
+}
+
+}  // namespace
+
 std::shared_ptr<const RandomPool> RandomPool::derive(const std::uint8_t seed[32]) {
-    return std::shared_ptr<const RandomPool>(new RandomPool(seed));
+    return derive_cached(seed);
 }
 
 void random2(const std::uint8_t seed[32], const RandomPool& pool, std::uint8_t* out,
