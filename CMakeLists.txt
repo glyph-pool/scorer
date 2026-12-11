@@ -324,6 +324,8 @@ if(GLYPH_SCORER_BUILD_BENCH)
         "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cxx"
     )
+    list(REMOVE_ITEM GLYPH_SCORER_BENCH_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/bench/cuda_batch_bench.cpp")
     if(GLYPH_SCORER_BENCH_SOURCES)
         add_executable(glyph-scorer-bench ${GLYPH_SCORER_BENCH_SOURCES})
         target_link_libraries(glyph-scorer-bench PRIVATE glyph_scorer glyph::scorer-core)
@@ -338,6 +340,15 @@ if(GLYPH_SCORER_BUILD_BENCH)
                        CXX_EXTENSIONS NO
         )
         glyph_scorer_mingw_runtime(glyph-scorer-bench)
+    endif()
+    if(GLYPH_SCORER_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/cuda_batch_bench.cpp")
+        add_executable(glyph-scorer-cuda-bench bench/cuda_batch_bench.cpp)
+        target_link_libraries(glyph-scorer-cuda-bench PRIVATE glyph_scorer)
+        target_include_directories(glyph-scorer-cuda-bench PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        set_target_properties(glyph-scorer-cuda-bench PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        glyph_scorer_mingw_runtime(glyph-scorer-cuda-bench)
     endif()
 endif()
 
