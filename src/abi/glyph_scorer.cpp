@@ -26,6 +26,11 @@
 #if defined(GLYPH_SCORER_ENABLE_CUDA)
 namespace glyph::scorer::cuda {
 bool available();
+bool parent_rating(const std::uint8_t* parent_ann, const std::uint8_t* targets,
+                   std::size_t targets_len, std::uint32_t shift_limit,
+                   std::uint32_t parent_shift, std::uint32_t control,
+                   std::uint32_t output, std::uint32_t* errors,
+                   std::uint32_t* shifts, int device);
 bool score_batch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
                  std::size_t targets_len, std::uint32_t shift_limit,
                  std::uint32_t parent_shift, const std::uint8_t* public_key,
@@ -668,6 +673,47 @@ extern "C" int32_t glyph_scorer_score_batch_active(
                                     parent_ann_len, parent_shift, public_key, nonces,
                                     nonce_count, anchor_digest, out_errors, out_shifts,
                                     error, error_len);
+}
+
+extern "C" int32_t glyph_scorer_parent_rating_active(
+    const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    uint32_t* out_error, uint32_t* out_shift, char* error, size_t error_len) {
+    const auto context = active_context();
+    if (!context) {
+        write_error(error, error_len, "no active scoring context");
+        return GLYPH_SCORER_ERR_NO_CONTEXT;
+    }
+    if (targets == nullptr || parent_ann == nullptr || out_error == nullptr ||
+        out_shift == nullptr) {
+        write_error(error, error_len, "parent rating arguments are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (parent_ann_len != GLYPH_SCORER_ANN_BYTES || shift_limit > GLYPH_SCORER_SHIFT_CAP ||
+        parent_shift > shift_limit || targets_len != GLYPH_SCORER_WINDOW_WIDTH + shift_limit) {
+        write_error(error, error_len, "parent rating dimensions are invalid");
+        return GLYPH_SCORER_ERR_ARGUMENT;
+    }
+    if (glyph_scorer_validate_ann(parent_ann, parent_ann_len, error, error_len) !=
+        GLYPH_SCORER_OK) {
+        return GLYPH_SCORER_ERR_ANN;
+    }
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+    if (!glyph::scorer::cuda::available()) {
+        write_error(error, error_len, "CUDA backend is unavailable");
+        return GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE;
+    }
+    if (!glyph::scorer::cuda::parent_rating(
+            parent_ann, targets, targets_len, shift_limit, parent_shift,
+            context->control_index(), context->output_index(), out_error, out_shift, 0)) {
+        write_error(error, error_len, "CUDA parent rating failed");
+        return GLYPH_SCORER_ERR_INTERNAL;
+    }
+    return GLYPH_SCORER_OK;
+#else
+    write_error(error, error_len, "GPU backend is not available in this build");
+    return GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE;
+#endif
 }
 
 extern "C" int32_t glyph_scorer_score_batch(

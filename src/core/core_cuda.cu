@@ -246,7 +246,74 @@ __global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
     }
 }
 
+__global__ void parent_kernel(const uint8_t* __restrict__ parent_ann,
+                             const uint8_t* __restrict__ parent_lut,
+                             const uint8_t* __restrict__ targets,
+                             uint32_t control, uint32_t output,
+                             uint32_t shift_limit, uint32_t parent_shift,
+                             uint32_t* __restrict__ errors,
+                             uint32_t* __restrict__ shifts) {
+    __shared__ Shared s;
+    const int tid = threadIdx.x;
+    const int threads = blockDim.x;
+    if (tid == 0) {
+        s.shift = parent_shift;
+        s.error = 0;
+        s.abort = 0;
+        s.done = 0;
+    }
+    for (int i = tid; i < N_LINKS; i += threads) {
+        s.neighbor[i] = reinterpret_cast<const uint16_t*>(parent_ann)[i];
+    }
+    const uint8_t* parent_initial = parent_ann + N_LINKS * 2;
+    for (int i = tid; i < N_POP; i += threads) s.initial[i] = parent_initial[i];
+    __syncthreads();
+    const Rating rating =
+        advance(s, parent_lut, targets, control, output, shift_limit, tid, threads);
+    if (tid == 0) {
+        errors[0] = rating.error;
+        shifts[0] = rating.shift;
+    }
+}
+
 }  // namespace
+
+bool parent_rating(const std::uint8_t* parent_ann, const std::uint8_t* targets,
+                   std::size_t targets_len, std::uint32_t shift_limit,
+                   std::uint32_t parent_shift, std::uint32_t control,
+                   std::uint32_t output, std::uint32_t* errors,
+                   std::uint32_t* shifts, int device) {
+    if (targets_len != static_cast<std::size_t>(kWindowWidth) + shift_limit) return false;
+    if (cudaSetDevice(device) != cudaSuccess) return false;
+    const size_t ann_bytes = static_cast<size_t>(N_LINKS) * 2 + N_POP + N_POP * kLutSize;
+    uint8_t* d_parent = nullptr;
+    uint8_t* d_targets = nullptr;
+    uint32_t* d_errors = nullptr;
+    uint32_t* d_shifts = nullptr;
+    bool ok = cudaMalloc(&d_parent, ann_bytes) == cudaSuccess &&
+              cudaMalloc(&d_targets, targets_len) == cudaSuccess &&
+              cudaMalloc(&d_errors, sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&d_shifts, sizeof(uint32_t)) == cudaSuccess;
+    if (ok) {
+        ok = cudaMemcpy(d_parent, parent_ann, ann_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_targets, targets, targets_len, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    if (ok) {
+        parent_kernel<<<1, 256>>>(d_parent, d_parent + N_LINKS * 2 + N_POP, d_targets,
+                                  control, output, shift_limit, parent_shift, d_errors,
+                                  d_shifts);
+        ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+    }
+    if (ok) {
+        ok = cudaMemcpy(errors, d_errors, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(shifts, d_shifts, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    cudaFree(d_parent);
+    cudaFree(d_targets);
+    cudaFree(d_errors);
+    cudaFree(d_shifts);
+    return ok;
+}
 
 bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
             std::size_t targets_len, std::uint32_t shift_limit,
