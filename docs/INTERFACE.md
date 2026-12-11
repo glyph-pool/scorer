@@ -260,9 +260,10 @@ Exact single-rewire ratings, and readout-only ratings for decoupled networks.
 | `targets` | bin(8760 + shift_limit) | yes | Target trits, values 0..2 |
 | `parent` | map | yes | `ann`: bin(34816), `shift`: uint32 in 0..168 and <= `shift_limit` |
 | `moves` | array of `{slot,target}` | one of | Neighbor slot 0..3071 and source neuron 0..1023; 1..64 items for `probe`, 1..4096 for `cprobe` |
+| `slots` | array of uint32 | one of | Enumerate every target for each slot (max 4096 candidates) |
 | `cone` | bool | one of | Evaluate every single rewire of the output's readout cone |
 
-Exactly one of `moves` or `cone` must be present. `probe` walks every candidate with the
+Exactly one of `moves`, `slots`, or `cone` must be present. `probe` walks every candidate with the
 exact CPU reference engine and caps at 64 candidates, because each candidate is a full
 replay. `cprobe` replays only the readout cone against a cached control trajectory (exact
 for slots outside the control closure) and caps at 4096 candidates; a candidate on a

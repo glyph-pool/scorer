@@ -391,6 +391,53 @@ bool parse_moves_field(const msgpack::Value& root, std::size_t max_count,
     return true;
 }
 
+bool parse_slots_field(const msgpack::Value& root, std::vector<std::uint32_t>& slots,
+                       bool& present, std::string& code, std::string& message) {
+    present = false;
+    bool duplicate = false;
+    const msgpack::Value* value = find_unique(root, "slots", duplicate);
+    if (duplicate) {
+        set_error(code, message, "invalid_request", "duplicate slots");
+        return false;
+    }
+    if (value == nullptr || value->type == msgpack::Type::Nil) return true;
+    present = true;
+    if (value->type != msgpack::Type::Array || value->array.empty() ||
+        value->array.size() > kPopulation * kNeighborsPerNeuron) {
+        set_error(code, message, "invalid_request", "slots must be a non-empty array");
+        return false;
+    }
+    slots.reserve(value->array.size());
+    for (const msgpack::Value& entry : value->array) {
+        std::uint32_t slot = 0;
+        if (!read_uint32(&entry, slot) || slot >= kPopulation * kNeighborsPerNeuron) {
+            set_error(code, message, "invalid_move", "slot must be 0..3071");
+            return false;
+        }
+        slots.push_back(slot);
+    }
+    return true;
+}
+
+bool enumerate_slot_moves(const Ann& parent, const std::vector<std::uint32_t>& slots,
+                          std::size_t max_candidates, std::vector<Move>& moves,
+                          std::string& code, std::string& message) {
+    const std::size_t total = slots.size() * (kPopulation - 1);
+    if (total > max_candidates) {
+        set_error(code, message, "too_many_candidates", "slots exceed the candidate cap");
+        return false;
+    }
+    moves.reserve(total);
+    for (std::uint32_t slot : slots) {
+        const std::uint32_t current = parent.neighbor[slot];
+        for (std::uint32_t target = 0; target < kPopulation; ++target) {
+            if (target == current) continue;
+            moves.push_back(Move{slot, target});
+        }
+    }
+    return true;
+}
+
 bool enumerate_cone_moves(const Context& context, const Ann& parent,
                           std::size_t max_candidates, std::vector<Move>& moves,
                           std::string& code, std::string& message) {
@@ -1294,7 +1341,9 @@ HttpResponse ScoreService::handle_probe_impl(std::span<const std::uint8_t> body,
     Ann parent;
     std::uint32_t parent_shift = 0;
     std::vector<Move> moves;
+    std::vector<std::uint32_t> slot_list;
     bool has_moves = false;
+    bool has_slots = false;
     bool cone = false;
     std::uint32_t requested_ms = 0;
     if (!parse_operation_envelope(root, request_id, code, message) ||
@@ -1305,6 +1354,7 @@ HttpResponse ScoreService::handle_probe_impl(std::span<const std::uint8_t> body,
         !parse_parent_field(root, parent, parent_shift, code, message) ||
         !parse_moves_field(root, readout_only ? 4096 : 64, moves, has_moves, code,
                           message) ||
+        !parse_slots_field(root, slot_list, has_slots, code, message) ||
         !parse_optional_bool(root, "cone", cone, code, message) ||
         !parse_deadline_field(root, requested_ms, code, message)) {
         encode_operation_error(response.body, request_id, code, code, message);
@@ -1318,9 +1368,9 @@ HttpResponse ScoreService::handle_probe_impl(std::span<const std::uint8_t> body,
         response.status = 200;
         return response;
     }
-    if (has_moves == cone) {
+    if (static_cast<int>(has_moves) + static_cast<int>(has_slots) + static_cast<int>(cone) != 1) {
         code = "invalid_request";
-        message = "exactly one of moves or cone is required";
+        message = "exactly one of moves, slots or cone is required";
         encode_operation_error(response.body, request_id, code, code, message);
         response.status = 400;
         return response;
@@ -1342,6 +1392,12 @@ HttpResponse ScoreService::handle_probe_impl(std::span<const std::uint8_t> body,
         return response;
     }
 
+    if (has_slots && !enumerate_slot_moves(parent, slot_list, readout_only ? 4096 : 4096,
+                                           moves, code, message)) {
+        encode_operation_error(response.body, request_id, code, code, message);
+        response.status = operation_status_for(code);
+        return response;
+    }
     if (cone && !enumerate_cone_moves(*context, parent, readout_only ? 4096 : 64,
                                       moves, code, message)) {
         encode_operation_error(response.body, request_id, code, code, message);
