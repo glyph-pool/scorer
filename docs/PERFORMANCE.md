@@ -258,7 +258,7 @@ Confidence:
   Linux, other kernels, or other compilers. The relative ordering of the compiled
   paths is expected to hold, but the absolute numbers and exact ratios are not
   portable.
-- GPU: no GPU implementation exists, so there are no GPU results or extrapolations.
+- GPU: CUDA is implemented and measured separately in `docs/GPU.md`; the CPU benchmark does not include it.
 - Multi-process or multi-host scheduling, NUMA placement, memory bandwidth, thermal
   behavior, and provider network latency are not measured.
 
@@ -290,7 +290,7 @@ mutation step or of the next periodic check inside a replay.
 
 ## Not measured
 
-- GPU throughput. There is no GPU implementation.
+- GPU throughput. See `docs/GPU.md` for the CUDA batch benchmark and validation.
 - Multi-process or multi-host scheduling.
 - NUMA placement, memory bandwidth, or thermal throttling.
 - Other CPU models, compilers, kernels, or bare-metal Linux.

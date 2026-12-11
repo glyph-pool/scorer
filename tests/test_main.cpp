@@ -1326,13 +1326,20 @@ void test_c_abi_basics() {
                                          sizeof(error)),
              0);
     CHECK_EQ(selected, GLYPH_SCORER_BACKEND_CPU);
-    CHECK_EQ(glyph_scorer_select_backend(GLYPH_SCORER_BACKEND_GPU, &selected, error,
-                                         sizeof(error)),
-             GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE);
-    CHECK_EQ(glyph_scorer_select_backend(GLYPH_SCORER_BACKEND_CPU |
-                                             GLYPH_SCORER_BACKEND_GPU,
-                                         &selected, error, sizeof(error)),
-             GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE);
+    if ((glyph_scorer_capabilities() & GLYPH_SCORER_BACKEND_GPU) == 0) {
+        CHECK_EQ(glyph_scorer_select_backend(GLYPH_SCORER_BACKEND_GPU, &selected, error,
+                                             sizeof(error)),
+                 GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE);
+        CHECK_EQ(glyph_scorer_select_backend(GLYPH_SCORER_BACKEND_CPU |
+                                                 GLYPH_SCORER_BACKEND_GPU,
+                                             &selected, error, sizeof(error)),
+                 GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE);
+    } else {
+        CHECK_EQ(glyph_scorer_select_backend(GLYPH_SCORER_BACKEND_GPU, &selected, error,
+                                             sizeof(error)),
+                 0);
+        CHECK_EQ(selected, GLYPH_SCORER_BACKEND_GPU);
+    }
 
     // GPU backend boundary is explicit and never faked.
     std::uint32_t score = 1;

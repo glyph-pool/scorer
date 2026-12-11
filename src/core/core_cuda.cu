@@ -63,8 +63,9 @@ __device__ __forceinline__ uint32_t nonce_budget(const uint8_t* nonce) {
 struct Shared {
     uint16_t neighbor[N_LINKS];
     uint8_t initial[N_POP];
-    uint8_t out[N_POP];
-    uint8_t prev[N_POP];
+    // Double-buffered neuron outputs: one buffer is read while the other is
+    // written, removing the per-tick copy and one block barrier.
+    uint8_t buf[2][N_POP];
     uint8_t ring[N_WINDOW];
     uint16_t undo_slot[N_MAX_CHANGES];
     uint16_t undo_prev[N_MAX_CHANGES];
@@ -75,19 +76,19 @@ struct Shared {
 };
 static_assert(sizeof(Shared) <= 48 * 1024, "one nonce state must fit the default shared-memory limit");
 
-__device__ void tick(Shared& s, const uint8_t* lut, int tid, int threads) {
-    for (int n = tid; n < N_POP; n += threads) {
-        s.prev[n] = s.out[n];
+__device__ __forceinline__ void tick(Shared& s, const uint8_t* lut, int& phase,
+                                     const uint16_t cached[4][kNeighbors], int tid,
+                                     int threads) {
+    const int next = phase ^ 1;
+    int slot = 0;
+    for (int n = tid; n < N_POP; n += threads, ++slot) {
+        const uint32_t t0 = s.buf[phase][cached[slot][0]];
+        const uint32_t t1 = s.buf[phase][cached[slot][1]];
+        const uint32_t t2 = s.buf[phase][cached[slot][2]];
+        s.buf[next][n] = lut[n * kLutSize + static_cast<int>(t0 + 3 * t1 + 9 * t2)];
     }
     __syncthreads();
-    for (int n = tid; n < N_POP; n += threads) {
-        const int base = n * kNeighbors;
-        const uint32_t t0 = s.prev[s.neighbor[base + 0]];
-        const uint32_t t1 = s.prev[s.neighbor[base + 1]];
-        const uint32_t t2 = s.prev[s.neighbor[base + 2]];
-        s.out[n] = lut[n * kLutSize + static_cast<int>(t0 + 3 * t1 + 9 * t2)];
-    }
-    __syncthreads();
+    phase = next;
 }
 
 // One replay from tick 0, sliding the graded frame while it is mastered.
@@ -96,7 +97,15 @@ __device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
                           uint32_t control, uint32_t output, uint32_t shift_limit,
                           int tid, int threads) {
     const uint32_t frame0 = s.shift;
-    for (int n = tid; n < N_POP; n += threads) s.out[n] = s.initial[n];
+    int phase = 0;
+    uint16_t cached[4][kNeighbors];
+    for (int n = tid, slot = 0; n < N_POP; n += threads, ++slot) {
+        const int base = n * kNeighbors;
+        cached[slot][0] = s.neighbor[base + 0];
+        cached[slot][1] = s.neighbor[base + 1];
+        cached[slot][2] = s.neighbor[base + 2];
+        s.buf[0][n] = s.initial[n];
+    }
     __syncthreads();
     uint64_t ticks = 0;
     uint64_t emit_count = 0;
@@ -114,10 +123,10 @@ __device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
             __syncthreads();
             return Rating{s.error, s.shift};
         }
-        tick(s, lut, tid, threads);
+        tick(s, lut, phase, cached, tid, threads);
 
         if (tid == 0) {
-            if (s.out[control] != 2) {
+            if (s.buf[phase][control] != 2) {
                 const uint64_t abs_index = emit_count++;
                 if (abs_index >= frame0) {
                     const uint64_t rel = abs_index - frame0;
@@ -126,7 +135,7 @@ __device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
                         window_sum -= s.ring[slot];
                     }
                     const uint8_t wrong =
-                        (s.out[output] != targets[abs_index]) ? uint8_t{1} : uint8_t{0};
+                        (s.buf[phase][output] != targets[abs_index]) ? uint8_t{1} : uint8_t{0};
                     s.ring[slot] = wrong;
                     window_sum += wrong;
                     if (rel + 1 >= static_cast<uint64_t>(N_WINDOW)) {
@@ -169,7 +178,7 @@ __device__ void rollback(Shared& s, int count) {
     }
 }
 
-__global__ void score_kernel(const uint8_t* __restrict__ parent_ann,
+__global__ __launch_bounds__(1024, 2) void score_kernel(const uint8_t* __restrict__ parent_ann,
                              const uint8_t* __restrict__ parent_lut,
                              const uint8_t* __restrict__ targets,
                              const uint64_t* __restrict__ seeds,
@@ -345,10 +354,10 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
              cudaMemcpy(d_nonces, nonces, nonce_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (ok) {
-        // Keeping the invariant 27 KiB LUT in global/L2 memory drops shared
-        // state to ~18 KiB, so 256-thread blocks reach five resident blocks
-        // per SM (1280 threads) instead of two.
-        score_kernel<<<static_cast<unsigned>(nonce_count), 256>>>(
+        // The 27 KiB LUT stays in global/L1; shared state is ~18 KiB. One
+        // block uses all 1024 neuron lanes so every tick needs no per-thread
+        // neuron loop; two blocks remain resident per SM (2048 threads).
+        score_kernel<<<static_cast<unsigned>(nonce_count), 1024>>>(
             d_parent, d_parent + N_LINKS * 2 + N_POP, d_targets, d_seeds, d_nonces,
             static_cast<uint32_t>(nonce_count), control, output, shift_limit,
             parent_shift, d_errors, d_shifts);

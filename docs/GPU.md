@@ -1,8 +1,35 @@
-# GPU backend boundary
+# GPU backend
 
-Status: interface reserved, **no GPU implementation exists in this repository**. A
-CPU-only build must return `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE` for GPU requests. There
-is no fallback that pretends to use a GPU.
+Status: implemented behind `-DGLYPH_SCORER_ENABLE_CUDA=ON`. A CPU-only build still
+returns `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE` for GPU requests; there is no fake
+fallback.
+
+The bpp9000 kernel uses one 1024-thread block per nonce. Tick state is double-buffered
+(no per-tick neuron copy), neighbor indices are cached in registers for the whole replay,
+and the 27 KiB LUT stays in global/L1. The parent walk still replays 1000 mutation steps,
+so the kernel preserves the reference accept/rollback and sliding-frame semantics exactly.
+
+Measured on one RTX 3090 with the epoch-243 fixture, 16 nonces, after GPU-idle
+stabilization:
+
+| Variant | Seconds | Nonces/s | Speedup |
+|---|---:|---:|---:|
+| original 256-thread / copy-buffer | 23.09 | 0.693 | 1.00x |
+| double buffer, 1024 threads | 11.47 | 1.395 | 2.01x |
+| + register neighbor cache | 10.82 | 1.479 | 2.13x |
+| 512 threads + register cache | 12.47 | 1.284 | 1.85x |
+
+The first fixture nonce matches the CPU path exactly: `5645/0`. A standalone batch
+benchmark is in `bench/cuda_batch_bench.cpp`; it compares the first GPU result to the CPU
+context and reports batch throughput. Run it with a single visible device:
+
+```sh
+CUDA_VISIBLE_DEVICES=0 LD_LIBRARY_PATH=<build> ./glyph-scorer-bench 256
+```
+
+The kernel does not implement the CPU mutation-parallel speculation lanes; on a 3090 the
+memory wavefront is already saturated, so the measured gains come from removing the
+per-tick copy/barrier and shared-neighbor reads rather than from adding ALU speculation.
 
 ## What the miner ships
 

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     glyph-scorer
-    VERSION 0.1.12
+    VERSION 0.1.13
     DESCRIPTION "Glyph Pool bpp9000 re-scoring engine"
     HOMEPAGE_URL "https://pool.glyphq.org"
     LANGUAGES CXX
@@ -326,7 +326,7 @@ if(GLYPH_SCORER_BUILD_BENCH)
     )
     if(GLYPH_SCORER_BENCH_SOURCES)
         add_executable(glyph-scorer-bench ${GLYPH_SCORER_BENCH_SOURCES})
-        target_link_libraries(glyph-scorer-bench PRIVATE glyph::scorer-core)
+        target_link_libraries(glyph-scorer-bench PRIVATE glyph_scorer glyph::scorer-core)
         target_include_directories(
             glyph-scorer-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
                                        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
