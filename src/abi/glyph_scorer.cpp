@@ -675,7 +675,7 @@ extern "C" int32_t glyph_scorer_score_batch_active(
                                     error, error_len);
 }
 
-extern "C" int32_t glyph_scorer_parent_rating_active(
+extern "C" GLYPH_SCORER_API int32_t glyph_scorer_parent_rating_active(
     const uint8_t* targets, size_t targets_len, uint32_t shift_limit,
     const uint8_t* parent_ann, size_t parent_ann_len, uint32_t parent_shift,
     uint32_t* out_error, uint32_t* out_shift, char* error, size_t error_len) {
