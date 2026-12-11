@@ -278,7 +278,10 @@ bool launch(const std::uint8_t* parent_ann, const std::uint8_t* targets,
              cudaMemcpy(d_nonces, nonces, nonce_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (ok) {
-        score_kernel<<<static_cast<unsigned>(nonce_count), 256>>>(
+        // 512 threads/block gives two resident blocks per SM on sm_86 while
+        // keeping the shared-state footprint unchanged. The scalar 256-thread
+        // launch left half the warp slots idle behind two barriers per tick.
+        score_kernel<<<static_cast<unsigned>(nonce_count), 512>>>(
             d_parent, d_targets, d_seeds, d_nonces, static_cast<uint32_t>(nonce_count),
             control, output, shift_limit, parent_shift, d_errors, d_shifts);
         ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;

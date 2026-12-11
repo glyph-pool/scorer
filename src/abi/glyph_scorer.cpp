@@ -41,6 +41,8 @@ namespace {
 
 std::mutex g_context_mutex;
 std::shared_ptr<const glyph::scorer::Context> g_context;
+std::array<std::uint8_t, 32> g_context_seed{};
+bool g_context_seed_set = false;
 
 struct ContextHandle {
     std::shared_ptr<const glyph::scorer::Context> context;
@@ -364,9 +366,19 @@ int32_t glyph_scorer_init(const uint8_t* mining_seed, size_t mining_seed_len,
         return GLYPH_SCORER_ERR_ARGUMENT;
     }
     try {
-        auto context = glyph::scorer::Context::create(mining_seed);
         std::lock_guard<std::mutex> lock(g_context_mutex);
+        // The 512 MiB random pool is a function of the epoch mining seed. Jobs
+        // replace each other every anchor while the seed stays fixed; rebuilding
+        // the pool per job (and once per GPU process) is the dominant startup
+        // cost and a memory spike. Reuse the exact context for the same seed.
+        if (g_context && g_context_seed_set &&
+            std::memcmp(g_context_seed.data(), mining_seed, g_context_seed.size()) == 0) {
+            return GLYPH_SCORER_OK;
+        }
+        auto context = glyph::scorer::Context::create(mining_seed);
         g_context = std::move(context);
+        std::memcpy(g_context_seed.data(), mining_seed, g_context_seed.size());
+        g_context_seed_set = true;
     } catch (const std::exception& e) {
         write_error(error, error_len, e.what());
         return GLYPH_SCORER_ERR_INTERNAL;
@@ -380,6 +392,7 @@ int32_t glyph_scorer_init(const uint8_t* mining_seed, size_t mining_seed_len,
 void glyph_scorer_shutdown(void) {
     std::lock_guard<std::mutex> lock(g_context_mutex);
     g_context.reset();
+    g_context_seed_set = false;
 }
 
 int32_t glyph_score(const uint8_t* targets, size_t targets_len,
@@ -1075,17 +1088,19 @@ extern "C" int32_t glyph_scorer_craft(
     const glyph::scorer::CraftResult result =
         glyph::scorer::craft_nonce(*context, key, anchor, parent, request);
     *out_tries = result.tries;
-    if (!result.ok) {
-        write_error(error, error_len,
-                    result.error.empty() ? "craft failed" : result.error.c_str());
-        return result.deadline_hit ? GLYPH_SCORER_ERR_DEADLINE
-                                   : GLYPH_SCORER_ERR_ARGUMENT;
-    }
+    // The deadline is a partial-result boundary, not a reason to discard hits
+    // already found. The HTTP craft path already preserves them.
     const size_t written = std::min(capacity, result.hits.size());
     for (size_t i = 0; i < written; ++i) {
         out_counters[i] = result.hits[i].counter;
         out_ks[i] = result.hits[i].k;
     }
     *out_count = written;
+    if (!result.ok) {
+        write_error(error, error_len,
+                    result.error.empty() ? "craft failed" : result.error.c_str());
+        return result.deadline_hit ? GLYPH_SCORER_ERR_DEADLINE
+                                   : GLYPH_SCORER_ERR_ARGUMENT;
+    }
     return GLYPH_SCORER_OK;
 }
