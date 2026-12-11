@@ -57,6 +57,7 @@ RandomPool::RandomPool(const std::uint8_t seed[32],
 
 namespace {
 
+#if !defined(_WIN32)
 std::string seed_hex(const std::uint8_t seed[32]) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out(64, '0');
@@ -67,7 +68,6 @@ std::string seed_hex(const std::uint8_t seed[32]) {
     return out;
 }
 
-#if !defined(_WIN32)
 bool make_directories(const std::string& path) {
     std::string current;
     for (std::size_t i = 0; i <= path.size(); ++i) {
