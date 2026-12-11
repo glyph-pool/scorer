@@ -76,7 +76,7 @@ struct Shared {
 };
 static_assert(sizeof(Shared) <= 48 * 1024, "one nonce state must fit the default shared-memory limit");
 
-__device__ __forceinline__ void tick(Shared& s, const uint8_t* lut, int& phase,
+__device__ __forceinline__ void tick(Shared& s, const uint64_t lut[4], int& phase,
                                      const uint16_t cached[4][kNeighbors], int tid,
                                      int threads) {
     const int next = phase ^ 1;
@@ -85,7 +85,8 @@ __device__ __forceinline__ void tick(Shared& s, const uint8_t* lut, int& phase,
         const uint32_t t0 = s.buf[phase][cached[slot][0]];
         const uint32_t t1 = s.buf[phase][cached[slot][1]];
         const uint32_t t2 = s.buf[phase][cached[slot][2]];
-        s.buf[next][n] = lut[n * kLutSize + static_cast<int>(t0 + 3 * t1 + 9 * t2)];
+        const uint32_t code = t0 + 3 * t1 + 9 * t2;
+        s.buf[next][n] = static_cast<uint8_t>((lut[slot] >> (code * 2)) & 0x3);
     }
     __syncthreads();
     phase = next;
@@ -99,11 +100,15 @@ __device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
     const uint32_t frame0 = s.shift;
     int phase = 0;
     uint16_t cached[4][kNeighbors];
+    uint64_t lut_values[4] = {};
     for (int n = tid, slot = 0; n < N_POP; n += threads, ++slot) {
         const int base = n * kNeighbors;
         cached[slot][0] = s.neighbor[base + 0];
         cached[slot][1] = s.neighbor[base + 1];
         cached[slot][2] = s.neighbor[base + 2];
+        for (int i = 0; i < kLutSize; ++i) {
+            lut_values[slot] |= static_cast<uint64_t>(lut[n * kLutSize + i]) << (i * 2);
+        }
         s.buf[0][n] = s.initial[n];
     }
     __syncthreads();
@@ -123,7 +128,7 @@ __device__ Rating advance(Shared& s, const uint8_t* lut, const uint8_t* targets,
             __syncthreads();
             return Rating{s.error, s.shift};
         }
-        tick(s, lut, phase, cached, tid, threads);
+        tick(s, lut_values, phase, cached, tid, threads);
 
         if (tid == 0) {
             if (s.buf[phase][control] != 2) {

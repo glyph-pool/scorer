@@ -17,7 +17,8 @@ stabilization:
 | original 256-thread / copy-buffer | 23.09 | 0.693 | 1.00x |
 | double buffer, 1024 threads | 11.47 | 1.395 | 2.01x |
 | + register neighbor cache | 10.82 | 1.479 | 2.13x |
-| 512 threads + register cache | 12.47 | 1.284 | 1.85x |
+| + packed LUT rows in registers | 10.11 | 1.582 | 2.28x |
+| 512 threads + register neighbor cache | 12.47 | 1.284 | 1.85x |
 
 The first fixture nonce matches the CPU path exactly: `5645/0`. A standalone batch
 benchmark is in `bench/cuda_batch_bench.cpp`; it compares the first GPU result to the CPU
