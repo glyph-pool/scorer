@@ -1352,6 +1352,18 @@ void test_c_abi_basics() {
     CHECK_EQ(glyph_scorer_improves_parent(10, 1, 20, 0), 1);
     CHECK_EQ(glyph_scorer_improves_parent(10, 0, 20, 1), 0);
     CHECK_EQ(glyph_scorer_improves_parent(10, 0, 0xFFFFFFFFU, 0), 0);
+#if defined(GLYPH_SCORER_ENABLE_CUDA)
+    // A CUDA build has the GPU entry point compiled in; without a context it
+    // must still fail closed instead of fabricating a score.
+    CHECK_EQ(glyph_score_backend(GLYPH_SCORER_BACKEND_GPU, targets.data(),
+                                 targets.size(), 6, targets.data(), 34816, 0,
+                                 glyph::scorer::fixtures::kProviderPublicKey.data(),
+                                 nonce.data(),
+                                 glyph::scorer::fixtures::kProviderAnchorDigest.data(),
+                                 4350, &score, &shift, &ranking, error,
+                                 sizeof(error)),
+             GLYPH_SCORER_ERR_NO_CONTEXT);
+#else
     CHECK_EQ(glyph_score_backend(GLYPH_SCORER_BACKEND_GPU, targets.data(),
                                  targets.size(), 6, targets.data(), 34816, 0,
                                  glyph::scorer::fixtures::kProviderPublicKey.data(),
@@ -1360,6 +1372,7 @@ void test_c_abi_basics() {
                                  4350, &score, &shift, &ranking, error,
                                  sizeof(error)),
              GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE);
+#endif
     CHECK_EQ(score, 0U);
     CHECK_EQ(shift, 0U);
     CHECK_EQ(ranking, 0U);
@@ -1380,6 +1393,8 @@ void test_c_abi_basics() {
 
 int test_craft_vectors(const glyph::scorer::Context& context);
 int test_neuron_endpoints(const glyph::scorer::Context& context);
+int test_cuda_cache_policy();
+int test_cuda_cache_equivalence();
 
 int main() {
     test_sha256();
@@ -1401,6 +1416,8 @@ int main() {
     test_c_abi_basics();
     g_failures += test_craft_vectors(*shared_context());
     g_failures += test_neuron_endpoints(*shared_context());
+    g_failures += test_cuda_cache_policy();
+    g_failures += test_cuda_cache_equivalence();
 
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

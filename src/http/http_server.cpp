@@ -260,6 +260,34 @@ void HttpServer::accept_loop() {
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 #endif
 
+        // Health probes must not sit behind a full scoring queue: the pool
+        // gates share acceptance on readiness, so a busy worker batch would
+        // otherwise make a healthy scorer look unavailable.
+        {
+            char peek[256];
+            const ssize_t n = ::recv(fd, peek, sizeof(peek) - 1, MSG_PEEK);
+            if (n > 0) {
+                const std::string head(peek, static_cast<std::size_t>(n));
+                const std::size_t line_end = head.find("\r\n");
+                const std::string request_line = head.substr(0, line_end);
+                const std::size_t sp1 = request_line.find(' ');
+                const std::size_t sp2 = sp1 == std::string::npos ? std::string::npos
+                                                                 : request_line.find(' ', sp1 + 1);
+                std::string target = sp2 == std::string::npos ? std::string()
+                    : request_line.substr(sp1 + 1, sp2 - sp1 - 1);
+                const std::size_t query = target.find('?');
+                if (query != std::string::npos) target.resize(query);
+                if (target == "/readyz" || target == "/healthz") {
+                    const HttpResponse response =
+                        target == "/readyz" ? service_.readyz() : service_.healthz();
+                    send_simple(fd, response.status, response.content_type,
+                                std::string_view(reinterpret_cast<const char*>(response.body.data()),
+                                                 response.body.size()));
+                    ::close(fd);
+                    continue;
+                }
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (queue_.size() >= config_.queue_depth) {

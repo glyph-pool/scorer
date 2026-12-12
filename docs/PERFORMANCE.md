@@ -274,6 +274,8 @@ absolute throughput.
 - Per-thread engine scratch is under 1 MiB for the vendored core engine and under 1 MiB
   for the scalar engine.
 - Batch memory is bounded by the 8 MiB body limit and 64 items.
+- The CUDA backend retains a process-wide device buffer cache capped at 512 MiB by
+  default (`GLYPH_SCORER_CUDA_CACHE_MB`); see `docs/GPU.md`.
 - Set a cgroup memory limit that covers the pool plus scratch; `--memory=2g` is a
   starting point, not a guarantee. An OOM kill is a configuration error, not a
   transient to retry forever.

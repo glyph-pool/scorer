@@ -4,6 +4,47 @@ Status: implemented behind `-DGLYPH_SCORER_ENABLE_CUDA=ON`. A CPU-only build sti
 returns `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE` for GPU requests; there is no fake
 fallback.
 
+## Device buffer cache
+
+Each process keeps one cache of device blocks per device and one non-blocking
+stream per device (`cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)`).
+Parent ANN, targets, mutation seeds, nonces, errors and shifts are requested
+from the cache; a miss allocates a power-of-two bucket (256-byte floor) and a
+hit takes the smallest free block that still holds the request, so a bucket
+that grew keeps serving smaller batches. Tail masking is explicit: the kernel
+is launched with the exact nonce count and only the requested error/shift
+elements are copied back, so capacity beyond the live tail is never read.
+
+The cache is enabled by default with a process-wide 512 MiB retention cap:
+
+```text
+GLYPH_SCORER_CUDA_CACHE_MB=512   # default; total across all devices
+GLYPH_SCORER_CUDA_CACHE_MB=0     # disable retention; allocate per call
+```
+
+Free blocks are evicted least recently used across all devices to stay under
+the retention cap. A request that cannot fit is still served (uncached) for that call and
+the block is freed on return instead of retained. All copies and the kernel run
+on the device stream and are synchronized before the host results are read.
+
+Failure handling separates recoverable pressure from a poisoned context:
+
+- A device allocation failure frees the retained cache, retries the acquisition
+  once, and otherwise runs the allocate-per-call path for that batch. The batch
+  is not re-scored after a kernel has started.
+- A sticky fault (`illegal address`, `launch failure`, `illegal instruction`,
+  `misaligned address`, `hardware stack`, `invalid PC`/`address space`) frees
+  that device's cache, emits one `scorer.cuda_fatal` record on stderr, and fails
+  the call. The failed batch is never retried; the primary context is reset on
+  the next call for that device, which is the scorer-library equivalent of the
+  pool restarting a worker.
+
+Unit tests cover bucket growth, shrink/odd sizes, the cap, LRU order, pressure
+bypass, allocation failure and generation invalidation with a fake allocator.
+The bit-for-bit equivalence tests compare the cached path with the retained
+allocate-per-call path and skip when no CUDA device is visible. Re-run
+`bench/cuda_batch_bench.cpp` on the target GPU class for throughput.
+
 The bpp9000 kernel uses one 1024-thread block per nonce. Tick state is double-buffered
 (no per-tick neuron copy), neighbor indices are cached in registers for the whole replay,
 and the 27 KiB LUT stays in global/L1. The parent walk still replays 1000 mutation steps,
